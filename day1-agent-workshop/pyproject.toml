@@ -1,0 +1,11 @@
+[project]
+name = "day1-agent-workshop"
+version = "0.1.0"
+description = "AI Agent 工作坊第一天：從 Function Calling 到 IT 支援 Agent"
+requires-python = ">=3.12"
+dependencies = [
+    "google-adk>=2.13.0",
+    "google-genai>=2.28.0",
+    "httpx>=0.28.0",
+    "python-dotenv>=1.0.0",
+]

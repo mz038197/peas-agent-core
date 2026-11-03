@@ -1,0 +1,797 @@
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Day 1 課前環境設定</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700;900&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
+<style>
+/* Layout: one reading column. A sticky progress strip, then sections of numbered step cards. Each card carries a "who does it" chip, commands, an agent prompt, a done-check and known errors. */
+:root {
+  --bg: #f6f7f5;
+  --surface: #ffffff;
+  --fg: #1d2421;
+  --muted: #5d6a64;
+  --line: #d9dfdb;
+  --accent: #0f6b5c;
+  --accent-soft: #e2efeb;
+  --self: #8a4b0f;
+  --self-soft: #f8ecdd;
+  --agent: #2f5f9f;
+  --agent-soft: #e3ecf7;
+  --code-bg: #eef1ef;
+  --font-body: "Noto Sans TC", "Microsoft JhengHei", "PingFang TC", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #131816; --surface: #1b2220; --fg: #e4ebe7; --muted: #9aa8a1; --line: #2e3834;
+    --accent: #5cc4ae; --accent-soft: #1d3330; --self: #f0b070; --self-soft: #3a2b1b;
+    --agent: #8cb6ea; --agent-soft: #1e2a3a; --code-bg: #141a18; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #131816; --surface: #1b2220; --fg: #e4ebe7; --muted: #9aa8a1; --line: #2e3834;
+  --accent: #5cc4ae; --accent-soft: #1d3330; --self: #f0b070; --self-soft: #3a2b1b;
+  --agent: #8cb6ea; --agent-soft: #1e2a3a; --code-bg: #141a18; color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--fg);
+  font-family: var(--font-body); font-size: 16px; line-height: 1.75;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 0 80px; margin: 0;
+}
+body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px); z-index: 10; background: var(--bg); }
+.wrap { max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 40px; }
+p { margin: 0; }
+ul, ol { margin: 0; padding-left: 1.4em; display: flex; flex-direction: column; gap: 4px; }
+a { color: var(--accent); }
+code { font-family: var(--font-mono); font-size: .88em; background: var(--code-bg); padding: 1px 5px; border-radius: 3px; overflow-wrap: anywhere; }
+h1 { font-weight: 900; font-size: clamp(26px, 5vw, 36px); line-height: 1.3; margin: 0; text-wrap: balance; }
+h2 { font-size: 22px; font-weight: 700; margin: 0; text-wrap: balance; }
+h3 { font-size: 17px; font-weight: 700; margin: 0; text-wrap: balance; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* Sticky progress */
+.progress { position: sticky; top: env(safe-area-inset-top, 0px); z-index: 5; background: var(--bg); padding-block: 12px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 14px; }
+.progress .track { flex: 1; height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; min-width: 0; }
+.progress .fill { height: 100%; width: 0; background: var(--accent); transition: width .3s; }
+.progress .count { font-family: var(--font-mono); font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) { .progress .fill { transition: none; } }
+
+header { display: flex; flex-direction: column; gap: 12px; padding-top: 24px; }
+.eyebrow { font-family: var(--font-mono); font-size: 13px; letter-spacing: .08em; color: var(--accent); text-transform: uppercase; }
+.lede { color: var(--muted); max-width: 62ch; }
+
+/* Legend */
+.legend { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
+.legend > div { background: var(--surface); border: 1px solid var(--line); border-radius: 4px; padding: 12px 14px; display: flex; flex-direction: column; gap: 6px; font-size: 14.5px; min-width: 0; }
+.chip { display: inline-flex; align-items: center; gap: 6px; align-self: flex-start; font-size: 12.5px; font-weight: 700; padding: 2px 9px; border-radius: 3px; white-space: nowrap; }
+.chip.self { background: var(--self-soft); color: var(--self); }
+.chip.agent { background: var(--agent-soft); color: var(--agent); }
+.chip.self::before, .chip.agent::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+
+/* Inputs */
+.vars { background: var(--surface); border: 1px solid var(--line); border-radius: 4px; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; }
+.vars .row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+.vars label { display: flex; flex-direction: column; gap: 4px; font-size: 14px; font-weight: 500; min-width: 0; }
+.vars input { font-family: var(--font-mono); font-size: 15px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: var(--fg); width: 100%; }
+.vars .hint { font-size: 13px; color: var(--muted); font-weight: 400; }
+.os { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 14px; }
+.os button { font: inherit; font-size: 14px; padding: 4px 14px; border-radius: 4px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); cursor: pointer; }
+.os button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--surface); }
+
+/* Sections */
+.part { display: flex; flex-direction: column; gap: 16px; }
+.part-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-bottom: 8px; border-bottom: 2px solid var(--fg); }
+.part-head .status { font-size: 13px; color: var(--muted); }
+.pending { background: var(--surface); border: 1px dashed var(--line); border-radius: 4px; padding: 18px; color: var(--muted); }
+
+/* Step card */
+.step { background: var(--surface); border: 1px solid var(--line); border-radius: 4px; padding: 18px 20px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.step.done { border-color: var(--accent); }
+.step-head { display: flex; align-items: flex-start; gap: 12px; }
+.step-head input[type="checkbox"] { width: 20px; height: 20px; margin-top: 3px; accent-color: var(--accent); flex: none; cursor: pointer; }
+.step-head .titles { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.step-head .num { font-family: var(--font-mono); font-size: 13px; color: var(--muted); }
+.step.done h3 { color: var(--muted); }
+.step .why { color: var(--muted); font-size: 15px; }
+.label { font-size: 12.5px; font-weight: 700; letter-spacing: .06em; color: var(--muted); }
+.block { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.codewrap { position: relative; }
+pre { margin: 0; background: var(--code-bg); border-radius: 4px; padding: 12px 14px; padding-right: 72px; font-family: var(--font-mono); font-size: 13.5px; line-height: 1.6; overflow-x: auto; white-space: pre; }
+pre.prompt { white-space: pre-wrap; font-family: var(--font-body); font-size: 14.5px; background: var(--agent-soft); }
+.copy { position: absolute; top: 8px; right: 8px; font: inherit; font-size: 12.5px; padding: 2px 10px; border-radius: 3px; border: 1px solid var(--line); background: var(--surface); color: var(--fg); cursor: pointer; }
+.ok { font-size: 15px; }
+.ok b { color: var(--accent); }
+details { border-top: 1px dashed var(--line); padding-top: 10px; }
+summary { cursor: pointer; font-size: 14.5px; font-weight: 500; color: var(--muted); }
+details dl { margin: 10px 0 0; display: flex; flex-direction: column; gap: 10px; font-size: 14.5px; }
+details dt { font-family: var(--font-mono); font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+details dd { margin: 2px 0 0; }
+.warn { background: var(--self-soft); border-left: 3px solid var(--self); padding: 10px 14px; border-radius: 0 4px 4px 0; font-size: 15px; }
+.warn b { color: var(--self); }
+[data-os-only] { display: none; }
+body.os-win [data-os-only="win"], body.os-mac [data-os-only="mac"] { display: flex; }
+
+footer { color: var(--muted); font-size: 13px; border-top: 1px solid var(--line); padding-top: 16px; }
+
+@media (max-width: 560px) {
+  .vars .row { grid-template-columns: 1fr; }
+  .step { padding: 16px; }
+}
+</style>
+
+<div class="wrap">
+
+<div class="progress" aria-label="完成進度">
+  <div class="track"><div class="fill" id="fill"></div></div>
+  <span class="count" id="count">0 / 0 完成</span>
+</div>
+
+<header>
+  <div class="eyebrow">AI Agent 企業流程整合進階工作坊 · 課前準備</div>
+  <h1>Day 1 課前環境設定</h1>
+  <p class="lede">請在上課前完成這份清單。每一步都標示誰來做。完成一步就打勾，這個頁面會記住您的進度。</p>
+</header>
+
+<section class="legend" aria-label="標籤說明">
+  <div>
+    <span class="chip self">自己做</span>
+    <p>只能由您本人在瀏覽器操作。例如登入、綁定信用卡、產生 Token。</p>
+  </div>
+  <div>
+    <span class="chip agent">可以請 Agent 做</span>
+    <p>複製藍色框的提示詞，貼給您的 AI Agent。沒有 Agent 時，自己貼上灰色框的指令。</p>
+  </div>
+</section>
+
+<section class="vars" aria-label="個人設定">
+  <p class="label">先填這三個值，下面的指令會自動帶入</p>
+  <div class="row">
+    <label for="pid">GCP 專案 ID
+      <input id="pid" type="text" spellcheck="false" autocomplete="off" placeholder="adk-ws-amy-2481">
+      <span class="hint">自己取。6～30 個小寫英文、數字或連字號，英文開頭。全世界不能重複，建議加上名字和 4 個數字。</span>
+    </label>
+    <label for="billing">帳單帳戶 ID
+      <input id="billing" type="text" spellcheck="false" autocomplete="off" placeholder="01AB23-45CD67-89EF01">
+      <span class="hint">在 B4 步驟查到後再填。</span>
+    </label>
+    <label for="ghuser">GitHub 帳號
+      <input id="ghuser" type="text" spellcheck="false" autocomplete="off" placeholder="amy-lin">
+      <span class="hint">您登入 GitHub 用的帳號名稱。D 段會用到。</span>
+    </label>
+  </div>
+  <div class="os" role="group" aria-label="作業系統">
+    <span>我的電腦：</span>
+    <button type="button" id="os-win" data-os="win" aria-pressed="true">Windows</button>
+    <button type="button" id="os-mac" data-os="mac" aria-pressed="false">macOS</button>
+  </div>
+  <p class="hint" style="font-size:13px;color:var(--muted)">Windows 的指令請在 PowerShell 執行。macOS 的指令請在「終端機」執行。</p>
+</section>
+
+<!-- ───────────── A ───────────── -->
+<section class="part">
+  <div class="part-head"><h2>A. 安裝工具</h2><span class="status">約 10 分鐘</span></div>
+
+  <article class="step" data-step="a1">
+    <div class="step-head">
+      <input type="checkbox" id="chk-a1" aria-label="A1 完成">
+      <div class="titles"><span class="num">A1</span><h3>安裝 uv（Python 套件管理工具）</h3><span class="chip agent">可以請 Agent 做</span></div>
+    </div>
+    <p class="why">課程用 uv 安裝套件和執行 Python。uv 會自動下載需要的 Python 版本。</p>
+    <div class="block">
+      <span class="label">給 Agent 的提示詞</span>
+      <div class="codewrap"><pre class="prompt">請幫我在這台電腦安裝 uv（Astral 出的 Python 套件管理工具）。執行每個指令前，先告訴我指令內容。安裝完成後，執行 uv --version，把結果告訴我。</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <div class="block" data-os-only="win">
+      <span class="label">自己執行（Windows PowerShell）</span>
+      <div class="codewrap"><pre>winget install --id astral-sh.uv -e</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <div class="block" data-os-only="mac">
+      <span class="label">自己執行（macOS 終端機）</span>
+      <div class="codewrap"><pre>curl -LsSf https://astral.sh/uv/install.sh | sh</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <p class="ok"><b>完成的樣子：</b>開一個新的終端機，執行 <code>uv --version</code>，畫面顯示版本號碼。</p>
+  </article>
+
+  <article class="step" data-step="a2">
+    <div class="step-head">
+      <input type="checkbox" id="chk-a2" aria-label="A2 完成">
+      <div class="titles"><span class="num">A2</span><h3>安裝 Google Cloud CLI（gcloud）</h3><span class="chip agent">可以請 Agent 做</span></div>
+    </div>
+    <p class="why">gcloud 是操作 Google Cloud 的指令工具。後面建立專案、啟用 API 和登入都要用它。</p>
+    <div class="block">
+      <span class="label">給 Agent 的提示詞</span>
+      <div class="codewrap"><pre class="prompt">請幫我在這台電腦安裝 Google Cloud CLI（gcloud）。執行每個指令前，先告訴我指令內容。安裝完成後，執行 gcloud --version，把結果告訴我。如果目前的終端機找不到 gcloud，請告訴我 gcloud 的完整安裝路徑。</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <div class="block" data-os-only="win">
+      <span class="label">自己執行（Windows PowerShell）</span>
+      <div class="codewrap"><pre>winget install --id Google.CloudSDK -e</pre><button class="copy" type="button">複製</button></div>
+      <p class="why">安裝時，Windows 會問要不要允許以系統管理員身分執行，請按「是」。</p>
+    </div>
+    <div class="block" data-os-only="mac">
+      <span class="label">自己安裝（macOS）</span>
+      <p>照官方說明下載並安裝：<a href="https://cloud.google.com/sdk/docs/install" target="_blank" rel="noopener">cloud.google.com/sdk/docs/install</a></p>
+    </div>
+    <p class="ok"><b>完成的樣子：</b>開一個新的終端機，執行 <code>gcloud --version</code>，畫面第一行是 <code>Google Cloud SDK</code> 加版本號碼。</p>
+    <details>
+      <summary>常見問題</summary>
+      <dl>
+        <div><dt>gcloud : 無法辨識 'gcloud' 詞彙</dt><dd>安裝已經完成，但目前的終端機還不知道新程式的位置。請關閉終端機，再開一個新的。</dd></div>
+      </dl>
+    </details>
+  </article>
+
+  <article class="step" data-step="a3">
+    <div class="step-head">
+      <input type="checkbox" id="chk-a3" aria-label="A3 完成">
+      <div class="titles"><span class="num">A3</span><h3>取得課程資料夾，安裝套件</h3><span class="chip agent">可以請 Agent 做</span></div>
+    </div>
+    <p class="why">課程資料夾 <code>day1-agent-workshop</code> 由講師提供。裡面有每一堂課的範例程式和設定範本 <code>.env.example</code>。</p>
+    <ol>
+      <li>把講師提供的 <code>day1-agent-workshop</code> 資料夾放到您的電腦，例如桌面。</li>
+      <li>在終端機進入這個資料夾，再執行下面的指令。</li>
+    </ol>
+    <div class="block">
+      <span class="label">給 Agent 的提示詞（請在 day1-agent-workshop 資料夾中開啟 Agent）</span>
+      <div class="codewrap"><pre class="prompt">我在 day1-agent-workshop 資料夾中。請幫我：
+1. 執行 uv sync，安裝課程需要的套件。
+2. 如果資料夾中還沒有 .env，就把 .env.example 複製一份，命名為 .env。已經有 .env 的話，不要覆蓋它。
+執行每個指令前，先告訴我指令內容。</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <div class="block" data-os-only="win">
+      <span class="label">自己執行（Windows PowerShell）</span>
+      <div class="codewrap"><pre>uv sync
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <div class="block" data-os-only="mac">
+      <span class="label">自己執行（macOS 終端機）</span>
+      <div class="codewrap"><pre>uv sync
+[ -f .env ] || cp .env.example .env</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <p class="ok"><b>完成的樣子：</b><code>uv sync</code> 最後顯示 <code>Installed ... packages</code>。資料夾中多了 <code>.venv</code> 資料夾和 <code>.env</code> 檔案。</p>
+    <p class="warn"><b>注意：</b><code>.env</code> 之後會存放您的 Token。請不要把它寄給別人，也不要上傳到網路上。</p>
+  </article>
+</section>
+
+<!-- ───────────── B ───────────── -->
+<section class="part">
+  <div class="part-head"><h2>B. Google Cloud 與 Vertex AI</h2><span class="status">約 20 分鐘</span></div>
+
+  <p class="warn"><b>注意：</b>B1 要綁定信用卡。這一步最花時間，請不要留到上課當天。</p>
+
+  <article class="step" data-step="b1">
+    <div class="step-head">
+      <input type="checkbox" id="chk-b1" aria-label="B1 完成">
+      <div class="titles"><span class="num">B1</span><h3>啟用免費試用，建立帳單帳戶</h3><span class="chip self">自己做</span></div>
+    </div>
+    <p class="why">Vertex AI 一定要連結帳單帳戶才能使用。新帳號的免費試用額度足夠上課使用。</p>
+    <ol>
+      <li>開啟 <a href="https://console.cloud.google.com/freetrial" target="_blank" rel="noopener">console.cloud.google.com/freetrial</a>，用您的 Google 帳號登入。</li>
+      <li>照畫面填入國家和信用卡資料。</li>
+      <li>完成後，系統會自動建立一個帳單帳戶。</li>
+    </ol>
+    <p class="ok"><b>完成的樣子：</b>開啟 <a href="https://console.cloud.google.com/billing" target="_blank" rel="noopener">帳單頁面</a>，列表中有一個狀態為「有效」的帳單帳戶。</p>
+    <details>
+      <summary>常見問題</summary>
+      <dl>
+        <div><dt>我的帳號以前用過免費試用</dt><dd>不能再拿到試用額度。直接在帳單頁面建立一般帳單帳戶。上課的用量很小，通常只有幾十元新臺幣。</dd></div>
+        <div><dt>想避免意外費用</dt><dd>在帳單頁面左側選「預算與快訊」，設定一個預算。例如每月 NT$300，超過時寄信通知您。</dd></div>
+      </dl>
+    </details>
+  </article>
+
+  <article class="step" data-step="b2">
+    <div class="step-head">
+      <input type="checkbox" id="chk-b2" aria-label="B2 完成">
+      <div class="titles"><span class="num">B2</span><h3>用 gcloud 登入 Google 帳號</h3><span class="chip agent">可以請 Agent 做</span></div>
+    </div>
+    <p class="why">Agent 可以替您執行登入指令。指令會打開瀏覽器，瀏覽器上的「允許」要您自己按。這一次登入同時讓 gcloud 指令和您的 Python 程式都能使用 Google Cloud。</p>
+    <div class="block">
+      <span class="label">給 Agent 的提示詞</span>
+      <div class="codewrap"><pre class="prompt">請執行 gcloud auth login --update-adc，幫我登入 Google Cloud。瀏覽器打開後，我會自己選帳號並按「允許」。如果畫面問到 GOOGLE_APPLICATION_CREDENTIALS 要不要繼續，請回答 Y。登入完成後，執行 gcloud auth list，告訴我目前登入的帳號。</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <div class="block">
+      <span class="label">自己執行</span>
+      <div class="codewrap"><pre>gcloud auth login --update-adc</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <ol>
+      <li>瀏覽器打開後，選擇 B1 用的那個 Google 帳號。</li>
+      <li>按「允許」。</li>
+    </ol>
+    <p class="ok"><b>完成的樣子：</b>終端機顯示 <code>You are now logged in as [您的 Email]</code>。</p>
+    <details>
+      <summary>常見問題</summary>
+      <dl>
+        <div><dt>The environment variable [GOOGLE_APPLICATION_CREDENTIALS] is set to ...</dt><dd>您的電腦設定了另一組舊的 Google 憑證。這次登入仍然會成功，請按 Enter 繼續。B6 的測試指令會暫時忽略這組舊憑證。</dd></div>
+      </dl>
+    </details>
+  </article>
+
+  <article class="step" data-step="b3">
+    <div class="step-head">
+      <input type="checkbox" id="chk-b3" aria-label="B3 完成">
+      <div class="titles"><span class="num">B3</span><h3>建立 GCP 專案</h3><span class="chip agent">可以請 Agent 做</span></div>
+    </div>
+    <p class="why">專案是放所有 Google Cloud 資源的地方。課程用的 Gemini 用量、日誌和帳單都會記在這個專案下。</p>
+    <div class="block">
+      <span class="label">給 Agent 的提示詞</span>
+      <div class="codewrap"><pre class="prompt" data-tpl>請用 gcloud 幫我建立一個 GCP 專案，專案 ID 是 {PID}，並把它設為 gcloud 的預設專案。執行每個指令前，先告訴我指令內容。如果專案 ID 已經被別人使用，請停下來告訴我，不要自己換名字。</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <div class="block">
+      <span class="label">自己執行</span>
+      <div class="codewrap"><pre data-tpl>gcloud projects create {PID}
+gcloud config set project {PID}</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <p class="ok"><b>完成的樣子：</b>執行 <code data-tpl>gcloud projects describe {PID}</code>，畫面顯示 <code>lifecycleState: ACTIVE</code>。</p>
+    <details>
+      <summary>常見問題</summary>
+      <dl>
+        <div><dt>The project ID you specified is already in use</dt><dd>專案 ID 全世界不能重複。請在頁面上方換一個 ID，例如換掉後面的 4 個數字，再執行一次。</dd></div>
+      </dl>
+    </details>
+  </article>
+
+  <article class="step" data-step="b4">
+    <div class="step-head">
+      <input type="checkbox" id="chk-b4" aria-label="B4 完成">
+      <div class="titles"><span class="num">B4</span><h3>把專案連結到帳單帳戶</h3><span class="chip agent">可以請 Agent 做</span></div>
+    </div>
+    <p class="why">先查出帳單帳戶 ID，填到頁面上方。再把專案連結過去。</p>
+    <div class="block">
+      <span class="label">給 Agent 的提示詞</span>
+      <div class="codewrap"><pre class="prompt" data-tpl>請用 gcloud 列出我的帳單帳戶，只列出 OPEN 為 True 的帳戶。如果只有一個，就把專案 {PID} 連結到這個帳戶。如果有好幾個，請列給我選。執行每個指令前，先告訴我指令內容。如果出現 billing quota exceeded，請停下來，列出這個帳單帳戶已經連結的專案給我看，不要自己解除任何專案。</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <div class="block">
+      <span class="label">自己執行：第 1 步，查帳單帳戶 ID</span>
+      <div class="codewrap"><pre>gcloud billing accounts list</pre><button class="copy" type="button">複製</button></div>
+      <p class="why">複製 <code>OPEN</code> 為 <code>True</code> 那一行的 <code>ACCOUNT_ID</code>，貼到頁面上方的「帳單帳戶 ID」。</p>
+    </div>
+    <div class="block">
+      <span class="label">自己執行：第 2 步，連結帳單</span>
+      <div class="codewrap"><pre data-tpl>gcloud billing projects link {PID} --billing-account={BILLING}</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <p class="ok"><b>完成的樣子：</b>畫面顯示 <code>billingEnabled: true</code>。</p>
+    <details>
+      <summary>常見問題</summary>
+      <dl>
+        <div><dt>Cloud billing quota exceeded</dt><dd>一個帳單帳戶能連結的專案數量有上限，通常是 5 個。執行 <code data-tpl>gcloud billing projects list --billing-account={BILLING}</code> 看已經連結的專案。挑一個不再使用的專案，執行 <code>gcloud billing projects unlink 專案ID</code>，再連結一次。解除後，那個專案上的付費服務會停止，請先確認它真的不用了。</dd></div>
+        <div><dt>Listed 0 items</dt><dd>您還沒有帳單帳戶。請回到 B1。</dd></div>
+      </dl>
+    </details>
+  </article>
+
+  <article class="step" data-step="b5">
+    <div class="step-head">
+      <input type="checkbox" id="chk-b5" aria-label="B5 完成">
+      <div class="titles"><span class="num">B5</span><h3>啟用 Vertex AI API</h3><span class="chip agent">可以請 Agent 做</span></div>
+    </div>
+    <p class="why">Vertex AI 是企業呼叫 Gemini 的入口。啟用後，這個專案才能使用 Gemini。</p>
+    <div class="block">
+      <span class="label">給 Agent 的提示詞</span>
+      <div class="codewrap"><pre class="prompt" data-tpl>請用 gcloud 在專案 {PID} 啟用 Vertex AI API（aiplatform.googleapis.com），然後把 Application Default Credentials 的 quota project 設為 {PID}。執行每個指令前，先告訴我指令內容。</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <div class="block">
+      <span class="label">自己執行</span>
+      <div class="codewrap"><pre data-tpl>gcloud services enable aiplatform.googleapis.com --project {PID}
+gcloud auth application-default set-quota-project {PID}</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <p class="ok"><b>完成的樣子：</b>第一行顯示 <code>finished successfully</code>。第二行顯示 <code data-tpl>Quota project "{PID}" was added to ADC</code>。</p>
+    <details>
+      <summary>常見問題</summary>
+      <dl>
+        <div><dt>FAILED_PRECONDITION 或 Billing account ... is not found</dt><dd>專案還沒有連結帳單。請回到 B4。</dd></div>
+      </dl>
+    </details>
+  </article>
+
+  <article class="step" data-step="b6">
+    <div class="step-head">
+      <input type="checkbox" id="chk-b6" aria-label="B6 完成">
+      <div class="titles"><span class="num">B6</span><h3>測試：透過 Vertex AI 呼叫 Gemini</h3><span class="chip agent">可以請 Agent 做</span></div>
+    </div>
+    <p class="why">送一句話給 Gemini。收到回答，就代表上課要用的環境都準備好了。第一次執行會先下載套件，大約需要 30 秒。</p>
+    <div class="block">
+      <span class="label">給 Agent 的提示詞</span>
+      <div class="codewrap"><pre class="prompt" data-tpl>請用 uv 執行一段 Python 測試（uv run --no-project --with google-genai），透過 Vertex AI 呼叫 Gemini。設定：genai.Client(vertexai=True, project="{PID}", location="global")，模型 gemini-3.5-flash，內容「用一句繁體中文說：連線成功」。執行前，請在這次執行中移除環境變數 GOOGLE_APPLICATION_CREDENTIALS，但不要修改系統設定。把 Gemini 的回答告訴我。如果失敗，把完整的錯誤訊息告訴我。</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <div class="block" data-os-only="win">
+      <span class="label">自己執行（Windows PowerShell，整段一起貼上）</span>
+      <div class="codewrap"><pre data-tpl>Remove-Item Env:GOOGLE_APPLICATION_CREDENTIALS -ErrorAction SilentlyContinue
+@'
+import sys
+from google import genai
+sys.stdout.reconfigure(encoding="utf-8")
+client = genai.Client(vertexai=True, project="{PID}", location="global")
+r = client.models.generate_content(model="gemini-3.5-flash", contents="用一句繁體中文說：連線成功")
+print(r.text)
+'@ | uv run --no-project --with google-genai python -</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <div class="block" data-os-only="mac">
+      <span class="label">自己執行（macOS 終端機，整段一起貼上）</span>
+      <div class="codewrap"><pre data-tpl>unset GOOGLE_APPLICATION_CREDENTIALS
+uv run --no-project --with google-genai python - &lt;&lt;'PY'
+from google import genai
+client = genai.Client(vertexai=True, project="{PID}", location="global")
+r = client.models.generate_content(model="gemini-3.5-flash", contents="用一句繁體中文說：連線成功")
+print(r.text)
+PY</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <p class="ok"><b>完成的樣子：</b>畫面顯示 Gemini 用中文回答，例如「連線成功！」。</p>
+    <details>
+      <summary>常見問題</summary>
+      <dl>
+        <div><dt>404 NOT_FOUND ... Publisher model ... was not found</dt><dd>模型名稱不對，或這個模型已經停用。例如 <code>gemini-2.5-flash</code> 已經在 2026-10-20 停用。請確認指令中的模型是 <code>gemini-3.5-flash</code>。</dd></div>
+        <div><dt>403 PERMISSION_DENIED</dt><dd>剛啟用的 API 可能還沒生效。等 1 到 2 分鐘再試。還是失敗的話，回到 B5 確認 API 已經啟用。</dd></div>
+        <div><dt>DefaultCredentialsError 或 Reauthentication failed</dt><dd>程式用的登入沒有完成或已經過期。回到 B2 重新登入。</dd></div>
+        <div><dt>中文顯示成亂碼</dt><dd>這是終端機的編碼問題，API 已經呼叫成功。看得到一段回答，就代表測試通過。</dd></div>
+      </dl>
+    </details>
+  </article>
+
+  <article class="step" data-step="b7">
+    <div class="step-head">
+      <input type="checkbox" id="chk-b7" aria-label="B7 完成">
+      <div class="titles"><span class="num">B7</span><h3>把 GCP 設定存進 .env，執行第一支課程程式</h3><span class="chip agent">可以請 Agent 做</span></div>
+    </div>
+    <p class="why">課程的程式從 <code>.env</code> 讀取 GCP 專案 ID。填好以後，執行上午第一支範例程式，確認一切正常。</p>
+    <div class="block">
+      <span class="label">給 Agent 的提示詞</span>
+      <div class="codewrap"><pre class="prompt" data-tpl>我在 day1-agent-workshop 資料夾中。請幫我：
+1. 打開 .env，把 GOOGLE_CLOUD_PROJECT 的值改成 {PID}。其他的值不要改。
+2. 執行 uv run python step1_function_calling/01_hello_gemini.py，把畫面上的結果告訴我。
+執行每個指令前，先告訴我指令內容。</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <div class="block">
+      <span class="label">自己做</span>
+      <ol>
+        <li>用記事本或 VS Code 打開 <code>.env</code>。</li>
+        <li>找到 <code>GOOGLE_CLOUD_PROJECT=</code> 這一行，改成下面的內容，然後存檔。</li>
+      </ol>
+      <div class="codewrap"><pre data-tpl>GOOGLE_CLOUD_PROJECT={PID}</pre><button class="copy" type="button">複製</button></div>
+      <p class="why">接著在終端機執行：</p>
+      <div class="codewrap"><pre>uv run python step1_function_calling/01_hello_gemini.py</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <p class="ok"><b>完成的樣子：</b>畫面顯示 <code>模型：gemini-3.5-flash</code>、您的專案 ID，以及 Gemini 的自我介紹。</p>
+  </article>
+</section>
+
+<!-- ───────────── C ───────────── -->
+<section class="part">
+  <div class="part-head"><h2>C. Jira Cloud</h2><span class="status">約 10 分鐘</span></div>
+
+  <p class="warn"><b>注意：</b>Jira 免費版一個站台最多 10 人。所以每位學員都要申請自己的站台，不要和同學共用。</p>
+
+  <article class="step" data-step="c1">
+    <div class="step-head">
+      <input type="checkbox" id="chk-c1" aria-label="C1 完成">
+      <div class="titles"><span class="num">C1</span><h3>申請 Jira 免費站台</h3><span class="chip self">自己做</span></div>
+    </div>
+    <p class="why">課程的 Agent 會查詢和指派這個站台上的工單。</p>
+    <ol>
+      <li>開啟 <a href="https://www.atlassian.com/software/jira/free" target="_blank" rel="noopener">atlassian.com/software/jira/free</a>，按「Get it free」。</li>
+      <li>輸入 Email，到信箱點驗證連結，再設定姓名和密碼。</li>
+      <li>取一個站台名稱。它會變成 <code>名稱.atlassian.net</code>，之後不能修改。</li>
+      <li>畫面問您的角色和團隊時，隨便選就好。</li>
+      <li>Jira 可能會自動建立一個 <code>SCRUM</code> 專案。不用理它，C5 會另外建立課程用的專案。</li>
+    </ol>
+    <p class="ok"><b>完成的樣子：</b>瀏覽器顯示 Jira 的看板頁面，網址是 <code>https://名稱.atlassian.net/...</code>。</p>
+  </article>
+
+  <article class="step" data-step="c2">
+    <div class="step-head">
+      <input type="checkbox" id="chk-c2" aria-label="C2 完成">
+      <div class="titles"><span class="num">C2</span><h3>產生 Jira API Token</h3><span class="chip self">自己做</span></div>
+    </div>
+    <p class="why">Token 讓程式用您的身分呼叫 Jira。它和密碼一樣重要。</p>
+    <ol>
+      <li>開啟 <a href="https://id.atlassian.com/manage-profile/security/api-tokens" target="_blank" rel="noopener">id.atlassian.com/manage-profile/security/api-tokens</a>。</li>
+      <li>按「Create API token」。</li>
+      <li>名稱填 <code>adk-workshop</code>。到期日選最長的期限，至少要涵蓋上課日期。</li>
+      <li>按「Create」，再按「Copy」。</li>
+    </ol>
+    <p class="warn"><b>注意：</b>請不要選「Create API token with scopes」。有 scopes 的 Token 要用另一種網址呼叫 API，課程的程式不支援。另外，Token 只顯示這一次，請直接進行 C3。</p>
+  </article>
+
+  <article class="step" data-step="c3">
+    <div class="step-head">
+      <input type="checkbox" id="chk-c3" aria-label="C3 完成">
+      <div class="titles"><span class="num">C3</span><h3>把 Jira 設定存進 .env</h3><span class="chip self">自己做</span></div>
+    </div>
+    <p class="why">課程的程式從 <code>.env</code> 檔讀取設定。把 Token 存在檔案裡，就不用貼在對話或指令中。</p>
+    <ol>
+      <li>用記事本或 VS Code 打開 A3 建立的 <code>.env</code>。</li>
+      <li>找到 Jira 的三行，改成您自己的值，然後存檔。</li>
+    </ol>
+    <div class="block">
+      <span class="label">.env 的內容</span>
+      <div class="codewrap"><pre>JIRA_BASE_URL=https://你的站台名稱.atlassian.net
+JIRA_EMAIL=你申請 Jira 用的 Email
+JIRA_API_TOKEN=C2 複製的 Token</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <p class="warn"><b>注意：</b>請不要把 Token 貼給 Agent，也不要貼在聊天室或簡報上。Agent 需要 Token 時，請它從 <code>.env</code> 讀取。</p>
+  </article>
+
+  <article class="step" data-step="c4">
+    <div class="step-head">
+      <input type="checkbox" id="chk-c4" aria-label="C4 完成">
+      <div class="titles"><span class="num">C4</span><h3>測試 Jira 連線</h3><span class="chip agent">可以請 Agent 做</span></div>
+    </div>
+    <p class="why">確認站台網址、Email 和 Token 三個值都正確。</p>
+    <div class="block">
+      <span class="label">給 Agent 的提示詞</span>
+      <div class="codewrap"><pre class="prompt">請讀取 day1-agent-workshop/.env 裡的 JIRA_BASE_URL、JIRA_EMAIL 和 JIRA_API_TOKEN。用 Basic Auth（Email 加 Token）呼叫 GET {JIRA_BASE_URL}/rest/api/3/myself。不要把 Token 顯示在畫面上，也不要寫進其他檔案。告訴我 HTTP 狀態碼，以及回傳的 displayName 和 accountId。</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <div class="block">
+      <span class="label">自己檢查（瀏覽器）</span>
+      <p>在已經登入 Jira 的瀏覽器開啟 <code>https://你的站台名稱.atlassian.net/rest/api/3/myself</code>。這個方法只能確認站台網址正確，不能確認 Token。</p>
+    </div>
+    <p class="ok"><b>完成的樣子：</b>HTTP 狀態碼是 <code>200</code>，回傳您的姓名和一串 accountId。</p>
+    <details>
+      <summary>常見問題</summary>
+      <dl>
+        <div><dt>401 Unauthorized</dt><dd>Email 或 Token 不對。確認 <code>.env</code> 的值前後沒有空格或引號。還是失敗的話，回到 C2 產生一個新的 Token。</dd></div>
+        <div><dt>404 或找不到主機</dt><dd>站台網址不對。確認網址是 <code>https://</code> 開頭，結尾沒有斜線。</dd></div>
+      </dl>
+    </details>
+  </article>
+
+  <article class="step" data-step="c5">
+    <div class="step-head">
+      <input type="checkbox" id="chk-c5" aria-label="C5 完成">
+      <div class="titles"><span class="num">C5</span><h3>建立課程專案 SUP 和 20 張工單</h3><span class="chip agent">可以請 Agent 做</span></div>
+    </div>
+    <p class="why">種子腳本 <code>setup/seed_jira.py</code> 會建立 <code>SUP</code> 專案和 <code>SUP-1</code> 到 <code>SUP-20</code> 共 20 張 IT 工單。工單有已完成、進行中和待處理三種狀態。其中 SUP-3、SUP-5、SUP-8 和 GitHub 示範 repo 的 PR 對應。</p>
+    <div class="block">
+      <span class="label">給 Agent 的提示詞</span>
+      <div class="codewrap"><pre class="prompt">我在 day1-agent-workshop 資料夾中。請執行 uv run python setup/seed_jira.py，把畫面上的結果告訴我。執行前先告訴我指令內容。如果出現錯誤，把完整的錯誤訊息告訴我，不要自己刪除或修改 Jira 上的任何東西。</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <div class="block">
+      <span class="label">自己執行</span>
+      <div class="codewrap"><pre>uv run python setup/seed_jira.py</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <p class="ok"><b>完成的樣子：</b>畫面依序列出 <code>SUP-1</code> 到 <code>SUP-20</code>，最後顯示「完成」。在 Jira 看板上可以看到 4 個欄位：Backlog、Selected for Development、In Progress、Done。</p>
+    <details>
+      <summary>常見問題</summary>
+      <dl>
+        <div><dt>SUP-1 已經存在，但不是課程的工單</dt><dd>您的 SUP 專案裡已經有別的工單，編號會對不上。請在 Jira 打開 SUP 專案的「專案設定」，選「移到垃圾桶」，再執行一次腳本。</dd></div>
+        <div><dt>無法建立專案（HTTP 403）</dt><dd>您的帳號不是站台管理員。請確認您用的是自己申請的站台。也可以在 Jira 網頁手動建立：範本選「Kanban」，類型選「公司管理（Company-managed）」，名稱 <code>IT Support</code>，金鑰 <code>SUP</code>。建立後再執行一次腳本。</dd></div>
+        <div><dt>Jira 登入失敗（HTTP 401）</dt><dd>回到 C3 檢查 <code>.env</code>。</dd></div>
+      </dl>
+    </details>
+  </article>
+</section>
+
+<!-- ───────────── D ───────────── -->
+<section class="part">
+  <div class="part-head"><h2>D. GitHub</h2><span class="status">約 15 分鐘</span></div>
+
+  <p class="why">課程的 Agent 會用 Jira 工單編號找到 GitHub 上的 PR，再回報 CI 結果。所以每位學員要有一個自己的示範 repo，裡面有 3 個 PR：</p>
+  <div class="block">
+    <div class="codewrap"><pre style="padding-right:14px">SUP-3-fix-vpn-timeout   CI 通過
+SUP-5-password-policy   CI 失敗（刻意設計）
+SUP-8-disk-alert        CI 通過</pre></div>
+  </div>
+  <p class="why">建立 repo 和 PR 時，用 GitHub CLI（<code>gh</code>）的登入。上課時 Agent 只用一個唯讀 Token。這樣 Agent 拿不到寫入權限。</p>
+
+  <article class="step" data-step="d1">
+    <div class="step-head">
+      <input type="checkbox" id="chk-d1" aria-label="D1 完成">
+      <div class="titles"><span class="num">D1</span><h3>安裝 GitHub CLI（gh）</h3><span class="chip agent">可以請 Agent 做</span></div>
+    </div>
+    <p class="why">沒有 GitHub 帳號的話，請先到 <a href="https://github.com/signup" target="_blank" rel="noopener">github.com/signup</a> 免費申請。</p>
+    <div class="block">
+      <span class="label">給 Agent 的提示詞</span>
+      <div class="codewrap"><pre class="prompt">請幫我在這台電腦安裝 GitHub CLI（gh）。如果已經安裝了，就跳過安裝。執行每個指令前，先告訴我指令內容。完成後執行 gh --version，把結果告訴我。</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <div class="block" data-os-only="win">
+      <span class="label">自己執行（Windows PowerShell）</span>
+      <div class="codewrap"><pre>winget install --id GitHub.cli -e</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <div class="block" data-os-only="mac">
+      <span class="label">自己執行（macOS 終端機，需要先有 Homebrew）</span>
+      <div class="codewrap"><pre>brew install gh</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <p class="ok"><b>完成的樣子：</b>開一個新的終端機，執行 <code>gh --version</code>，畫面顯示版本號碼。</p>
+  </article>
+
+  <article class="step" data-step="d2">
+    <div class="step-head">
+      <input type="checkbox" id="chk-d2" aria-label="D2 完成">
+      <div class="titles"><span class="num">D2</span><h3>用 gh 登入 GitHub</h3><span class="chip agent">可以請 Agent 做</span></div>
+    </div>
+    <p class="why">Agent 可以替您執行登入指令。畫面會顯示一組 8 碼的一次性代碼。您在瀏覽器輸入代碼，再按「Authorize」。</p>
+    <div class="block">
+      <span class="label">給 Agent 的提示詞</span>
+      <div class="codewrap"><pre class="prompt">請執行 gh auth login --hostname github.com --git-protocol https --web，幫我登入 GitHub。把畫面上的一次性代碼告訴我，並提醒我開啟 https://github.com/login/device 輸入代碼。我會在瀏覽器按「Authorize」。我說完成以後，執行 gh auth status，告訴我登入的帳號。如果你的終端機不能執行需要互動的指令，請直接告訴我，我會自己執行。</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <div class="block">
+      <span class="label">自己執行</span>
+      <div class="codewrap"><pre>gh auth login</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <p class="why">自己執行時，畫面會問 4 個問題，請這樣選：</p>
+    <ol>
+      <li>「Where do you use GitHub?」選 <code>GitHub.com</code>。</li>
+      <li>「preferred protocol」選 <code>HTTPS</code>。</li>
+      <li>「Authenticate Git with your GitHub credentials?」選 <code>Yes</code>。</li>
+      <li>「How would you like to authenticate」選 <code>Login with a web browser</code>。</li>
+      <li>終端機顯示一組 8 碼的代碼。按 Enter 打開瀏覽器，輸入這組代碼，再按「Authorize」。</li>
+    </ol>
+    <p class="ok"><b>完成的樣子：</b>執行 <code>gh auth status</code>，畫面顯示 <code>Logged in to github.com account 您的帳號</code>。</p>
+  </article>
+
+  <article class="step" data-step="d3">
+    <div class="step-head">
+      <input type="checkbox" id="chk-d3" aria-label="D3 完成">
+      <div class="titles"><span class="num">D3</span><h3>用範本建立自己的 repo</h3><span class="chip self">自己做</span></div>
+    </div>
+    <ol>
+      <li>開啟講師的範本 repo：<a href="https://github.com/mz038197/it-support-demo" target="_blank" rel="noopener">github.com/mz038197/it-support-demo</a>。</li>
+      <li>按右上角綠色的「Use this template」，再選「Create a new repository」。</li>
+      <li>Owner 選您自己的帳號。Repository name 填 <code>it-support-demo</code>。</li>
+      <li>選 <code>Public</code>。</li>
+      <li>「Include all branches」不要勾選。</li>
+      <li>按「Create repository」。</li>
+    </ol>
+    <p class="ok"><b>完成的樣子：</b>瀏覽器顯示 <code data-tpl>github.com/{GHUSER}/it-support-demo</code>，裡面有 <code>it_tools</code>、<code>tests</code> 和 <code>README.md</code>。</p>
+  </article>
+
+  <article class="step" data-step="d4">
+    <div class="step-head">
+      <input type="checkbox" id="chk-d4" aria-label="D4 完成">
+      <div class="titles"><span class="num">D4</span><h3>建立示範 PR</h3><span class="chip agent">可以請 Agent 做</span></div>
+    </div>
+    <p class="why">種子腳本 <code>setup/seed_github.py</code> 會在您的 repo 建立 3 個分支和 3 個 PR。GitHub 會自動對每個 PR 執行 CI。</p>
+    <div class="block">
+      <span class="label">給 Agent 的提示詞</span>
+      <div class="codewrap"><pre class="prompt" data-tpl>我在 day1-agent-workshop 資料夾中。請幫我：
+1. 打開 .env，把 GITHUB_REPO 的值改成 {GHUSER}/it-support-demo。其他的值不要改。
+2. 執行 uv run python setup/seed_github.py，把畫面上的結果告訴我。
+3. 等 2 分鐘後，執行 gh run list -R {GHUSER}/it-support-demo --event pull_request，告訴我每個分支的 CI 結果。
+執行每個指令前，先告訴我指令內容。</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <div class="block">
+      <span class="label">自己做</span>
+      <ol>
+        <li>打開 <code>.env</code>，把 <code>GITHUB_REPO</code> 改成下面的值，然後存檔。</li>
+      </ol>
+      <div class="codewrap"><pre data-tpl>GITHUB_REPO={GHUSER}/it-support-demo</pre><button class="copy" type="button">複製</button></div>
+      <p class="why">接著在終端機執行：</p>
+      <div class="codewrap"><pre>uv run python setup/seed_github.py</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <p class="ok"><b>完成的樣子：</b>畫面顯示 3 個「開 PR」的網址。大約 1 分鐘後，在 repo 的 Pull requests 頁面看到 SUP-3 和 SUP-8 有綠色勾勾，SUP-5 有紅色叉叉。</p>
+    <details>
+      <summary>常見問題</summary>
+      <dl>
+        <div><dt>錯誤：找不到 repo</dt><dd>repo 名稱不對，或 D3 還沒完成。確認 <code>.env</code> 的 <code>GITHUB_REPO</code> 是「帳號/it-support-demo」。</dd></div>
+        <div><dt>錯誤：gh 還沒有登入</dt><dd>回到 D2。</dd></div>
+        <div><dt>PR 沒有出現 CI 結果</dt><dd>打開 repo 的 Actions 頁面。如果看到「Workflows aren’t being run on this repository」，按綠色按鈕啟用 Actions。然後在每個 PR 的頁面按「Close pull request」，再按「Reopen pull request」，CI 就會重新執行。</dd></div>
+      </dl>
+    </details>
+  </article>
+
+  <article class="step" data-step="d5">
+    <div class="step-head">
+      <input type="checkbox" id="chk-d5" aria-label="D5 完成">
+      <div class="titles"><span class="num">D5</span><h3>產生 Agent 用的唯讀 Token</h3><span class="chip self">自己做</span></div>
+    </div>
+    <p class="why">上課時，Agent 用這個 Token 查詢 PR 和 CI 結果。它只能讀取一個 repo，不能修改任何東西。</p>
+    <ol>
+      <li>開啟 <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">github.com/settings/personal-access-tokens/new</a>。</li>
+      <li>Token name 填 <code>adk-workshop</code>。Expiration 選一個上課日之後的日期。</li>
+      <li>Repository access 選「Only select repositories」，再選 <code>it-support-demo</code>。</li>
+      <li>在 Permissions 加入兩項權限：<code>Pull requests</code> 選 Read-only，<code>Actions</code> 選 Read-only。其他都不要加。</li>
+      <li>按「Generate token」，然後複製 Token。</li>
+      <li>打開 <code>.env</code>，把 Token 貼在 <code>GITHUB_TOKEN=</code> 後面，然後存檔。</li>
+    </ol>
+    <p class="warn"><b>注意：</b>Token 只顯示這一次。請不要把它貼給 Agent 或貼在聊天室。</p>
+  </article>
+
+  <article class="step" data-step="d6">
+    <div class="step-head">
+      <input type="checkbox" id="chk-d6" aria-label="D6 完成">
+      <div class="titles"><span class="num">D6</span><h3>測試 GitHub Token</h3><span class="chip agent">可以請 Agent 做</span></div>
+    </div>
+    <div class="block">
+      <span class="label">給 Agent 的提示詞</span>
+      <div class="codewrap"><pre class="prompt">請讀取 day1-agent-workshop/.env 的 GITHUB_REPO 和 GITHUB_TOKEN。不要用 gh，改用 HTTP 請求，在 header 加上 Authorization: Bearer {GITHUB_TOKEN}，呼叫 GET https://api.github.com/repos/{GITHUB_REPO}/pulls。不要把 Token 顯示在畫面上，也不要寫進其他檔案。告訴我 HTTP 狀態碼，以及每個 PR 的編號和標題。</pre><button class="copy" type="button">複製</button></div>
+    </div>
+    <p class="ok"><b>完成的樣子：</b>HTTP 狀態碼是 <code>200</code>，列出 SUP-3、SUP-5、SUP-8 三個 PR。</p>
+    <details>
+      <summary>常見問題</summary>
+      <dl>
+        <div><dt>401 Bad credentials</dt><dd>Token 不對或已經過期。確認 <code>.env</code> 的值前後沒有空格或引號。</dd></div>
+        <div><dt>404 Not Found</dt><dd>Token 沒有這個 repo 的權限。回到 D5，確認 Repository access 選了 <code>it-support-demo</code>。</dd></div>
+      </dl>
+    </details>
+  </article>
+</section>
+
+<footer>最後更新：2026-11-03。A 到 D 四段都已經完成。這個頁面的勾選紀錄只存在您的瀏覽器中。</footer>
+
+</div>
+
+<script>
+(function () {
+  var store = {
+    get: function (k) { try { return localStorage.getItem("d1setup:" + k); } catch (e) { return null; } },
+    set: function (k, v) { try { localStorage.setItem("d1setup:" + k, v); } catch (e) {} }
+  };
+
+  // Templates: remember the original text, then fill {PID} and {BILLING}.
+  var tpls = Array.prototype.slice.call(document.querySelectorAll("[data-tpl]"));
+  tpls.forEach(function (el) { el.dataset.src = el.textContent; });
+  var pid = document.getElementById("pid");
+  var billing = document.getElementById("billing");
+  var ghuser = document.getElementById("ghuser");
+  function fill() {
+    var p = pid.value.trim() || "你的專案ID";
+    var b = billing.value.trim() || "你的帳單帳戶ID";
+    var g = ghuser.value.trim() || "你的GitHub帳號";
+    tpls.forEach(function (el) {
+      el.textContent = el.dataset.src.split("{PID}").join(p).split("{BILLING}").join(b).split("{GHUSER}").join(g);
+    });
+  }
+  pid.value = store.get("pid") || "";
+  billing.value = store.get("billing") || "";
+  ghuser.value = store.get("ghuser") || "";
+  pid.addEventListener("input", function () { store.set("pid", pid.value.trim()); fill(); });
+  billing.addEventListener("input", function () { store.set("billing", billing.value.trim()); fill(); });
+  ghuser.addEventListener("input", function () { store.set("ghuser", ghuser.value.trim()); fill(); });
+  fill();
+
+  // OS toggle.
+  var osButtons = document.querySelectorAll(".os button");
+  function setOs(os) {
+    document.body.classList.remove("os-win", "os-mac");
+    document.body.classList.add("os-" + os);
+    osButtons.forEach(function (b) { b.setAttribute("aria-pressed", String(b.dataset.os === os)); });
+    store.set("os", os);
+  }
+  osButtons.forEach(function (b) { b.addEventListener("click", function () { setOs(b.dataset.os); }); });
+  var guess = /Mac/i.test(navigator.platform || "") ? "mac" : "win";
+  setOs(store.get("os") || guess);
+
+  // Checkboxes and progress.
+  var steps = Array.prototype.slice.call(document.querySelectorAll(".step"));
+  var fillBar = document.getElementById("fill");
+  var count = document.getElementById("count");
+  function progress() {
+    var done = steps.filter(function (s) { return s.querySelector("input[type=checkbox]").checked; }).length;
+    fillBar.style.width = (steps.length ? done / steps.length * 100 : 0) + "%";
+    count.textContent = done + " / " + steps.length + " 完成";
+  }
+  steps.forEach(function (s) {
+    var box = s.querySelector("input[type=checkbox]");
+    var key = "step:" + s.dataset.step;
+    box.checked = store.get(key) === "1";
+    s.classList.toggle("done", box.checked);
+    box.addEventListener("change", function () {
+      store.set(key, box.checked ? "1" : "0");
+      s.classList.toggle("done", box.checked);
+      progress();
+    });
+  });
+  progress();
+
+  // Copy buttons.
+  document.querySelectorAll(".copy").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var pre = btn.parentElement.querySelector("pre");
+      var text = pre.textContent;
+      function done() { btn.textContent = "已複製"; setTimeout(function () { btn.textContent = "複製"; }, 1500); }
+      function fallback() {
+        var r = document.createRange(); r.selectNodeContents(pre);
+        var sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
+        btn.textContent = "請按 Ctrl+C";
+        setTimeout(function () { btn.textContent = "複製"; }, 2500);
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done, fallback);
+      } else { fallback(); }
+    });
+  });
+})();
+</script>
