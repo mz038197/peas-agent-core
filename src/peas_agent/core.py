@@ -4,11 +4,12 @@ Agent Workshop 核心（agent_core.py）— WG-12～21 邏輯 + WG-22 `Agent` �
 對齊 `challenges-agent-workshop.md`（**WG-12～22**）；CLI 進入點見 **`main.py`**。
 學生 CLI 進入點：**`main.py`**（`from agent_core import Agent`）。
 
-公開 API：`Agent.create(workspace=..., session_name=..., config_path=..., config=..., builtin_tools=...)`、`Agent.chat(user_text, *, image_path=..., on_token=..., on_reasoning=..., on_stream_reset=...)`、`Agent.reload_llm_config()`
+公開 API：`Agent.create(workspace=..., session_name=..., config_path=..., config=..., builtin_tools=..., tool_check=..., max_tool_rounds=...)`、`Agent.chat(user_text, *, image_path=..., on_token=..., on_reasoning=..., on_stream_reset=..., on_tool_event=..., stop=...)`、`Agent.reload_llm_config()`
 """
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import os
@@ -18,10 +19,12 @@ import shutil
 import threading
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from langchain_core.messages import (
     AIMessage,
@@ -49,6 +52,15 @@ from peas_agent_tools.paths import (
 from peas_agent_tools.paths import resolve_project_path as _tools_resolve_project_path
 from peas_agent_skills import SkillsLoader, build_skills_summary
 from peas_agent.builtin_tools import BuiltinTools, build_builtin_tools, resolve_under
+from peas_agent.host_control import (
+    EndReason,
+    StoppableModel,
+    Stopped,
+    StopSignal,
+    ToolCheck,
+    ToolEvent,
+    ToolStatus,
+)
 from peas_agent.prompt_templates import (
     load_bundled_template,
     render_template,
@@ -104,6 +116,9 @@ class AgentRuntime:
     from_host: bool = False
     # 宿主給的內建工具名單；None 是預設的全部工具。
     builtin_names: tuple[str, ...] | None = None
+    # 宿主的工具檢查和工具輪的上限；None 是不檢查、不限制。
+    tool_check: ToolCheck | None = None
+    max_tool_rounds: int | None = None
     # 下面兩個由 _load_tools() 填入。
     builtin: BuiltinTools | None = None
     tools: dict[str, Any] = field(default_factory=dict)
@@ -1150,6 +1165,11 @@ def messages_for_model(messages: list[BaseMessage]) -> list[BaseMessage]:
 # ---------------------------------------------------------------------------
 
 
+# 沒有執行的工具的結果；模型在下一則訊息看到它。
+TOOL_STOPPED_RESULT = "[Tool not run: the user stopped the reply]"
+TOOL_ROUND_LIMIT_RESULT = "[Tool not run: the limit of tool rounds for one reply was reached]"
+
+
 def run_react_turn(
     llm_tools: ChatOpenAI,
     system_text: str,
@@ -1161,6 +1181,9 @@ def run_react_turn(
     on_stream_reset: Callable[[], None] | None = None,
     *,
     tool_runner: Callable[[str, dict[str, Any]], str] | None = None,
+    stop: StopSignal | None = None,
+    max_tool_rounds: int | None = None,
+    on_end: Callable[[EndReason], None] | None = None,
 ) -> tuple[str, list[BaseMessage]]:
     """單輪 ReAct：stream → tool_calls → ToolMessage 迴圈，直到純文字回覆。
 
@@ -1168,6 +1191,9 @@ def run_react_turn(
     WG-18＋WG-21：每段 stream 前以 `messages_for_model` 修復 transcript 並剝歷史圖。
     WG-21：`human_message` 可為本輪多模態；`history_human` 為寫入 history 之占位版。
     `tool_runner` 執行一個工具；省略時用模組最後載入的工具。
+    `stop` 停止後不開始新的工具；這時 `llm_tools` 要是 `StoppableModel`，它停止時丟出 `Stopped`。
+    `max_tool_rounds` 輪工具以後，模型還可以回答一次；它又要求工具時就停下來。
+    沒有執行的工具也有一則結果，因為模型不接受沒有結果的工具要求。
     """
     messages: list[BaseMessage] = [
         SystemMessage(content=system_text),
@@ -1176,25 +1202,48 @@ def run_react_turn(
     ]
     idx_turn_start = 1 + len(past)
     run_tool = tool_runner or _run_bound_tool
+    end_reason: EndReason = "done"
+    final_text = ""
+    tool_rounds = 0
 
     while True:
         messages = messages_for_model(messages)
-        response = _stream_model_response(
-            llm_tools,
-            messages,
-            on_token=on_token,
-            on_reasoning=on_reasoning,
-        )
+        try:
+            response = _stream_model_response(
+                llm_tools,
+                messages,
+                on_token=on_token,
+                on_reasoning=on_reasoning,
+            )
+        except Stopped:
+            end_reason = "stopped"
+            break
         messages.append(response)
         print()
 
         if response.tool_calls:
+            if max_tool_rounds is not None and tool_rounds >= max_tool_rounds:
+                end_reason = "round_limit"
+                final_text = extract_answer_text(response)
+                messages.extend(
+                    ToolMessage(
+                        content=TOOL_ROUND_LIMIT_RESULT,
+                        tool_call_id=str(tc["id"]),
+                        name=str(tc["name"]),
+                    )
+                    for tc in response.tool_calls
+                )
+                break
+            tool_rounds += 1
             if on_stream_reset is not None:
                 on_stream_reset()
             for tc in response.tool_calls:
                 name = str(tc["name"])
                 raw_args = dict(tc.get("args") or {})
-                result = run_tool(name, raw_args)
+                if stop is not None and stop.stopped:
+                    result = TOOL_STOPPED_RESULT
+                else:
+                    result = run_tool(name, raw_args)
                 print(f"\n[工具 {name}]\n{result}\n", flush=True)
                 messages.append(
                     ToolMessage(
@@ -1204,12 +1253,14 @@ def run_react_turn(
                     )
                 )
         else:
+            final_text = extract_answer_text(response)
             break
 
     turn_messages = messages[idx_turn_start:]
     if history_human is not None and turn_messages:
         turn_messages = [history_human, *turn_messages[1:]]
-    final_text = extract_answer_text(response)
+    if on_end is not None:
+        on_end(end_reason)
     return final_text, turn_messages
 
 
@@ -1595,7 +1646,11 @@ def ensure_budget_before_react(
             f"（WG-19 歸檔：history[{last_consolidated}:{final_idx}]"
             f" → memory/history.jsonl。）"
         )
-        _consolidate_pack(consolidation_llm, pack, session_key, store)
+        try:
+            _consolidate_pack(consolidation_llm, pack, session_key, store)
+        except Stopped:
+            # 已經歸檔的部分不要再歸檔一次。
+            return last_consolidated
         last_consolidated = final_idx
         # 回到 Phase A 重算（MEMORY 更新後 system 可能變長）
 
@@ -1636,6 +1691,8 @@ class Agent:
         self.llm_tools = llm_tools
         self.store = store
         self.runtime = runtime if runtime is not None else _module_runtime()
+        # 上一次 chat() 結束的原因；還在回答或 chat() 丟出錯誤時是 None。
+        self.end_reason: EndReason | None = None
 
     @classmethod
     def create(
@@ -1648,13 +1705,20 @@ class Agent:
         config_path: str | Path | None = None,
         config: Mapping[str, Any] | None = None,
         builtin_tools: Sequence[str] | None = None,
+        tool_check: ToolCheck | None = None,
+        max_tool_rounds: int | None = None,
     ) -> Agent:
         """建立一個 agent；它的設定、工具和技能不和其他 agent 共用。
 
         config：宿主直接交付的設定，格式和 config.json 相同，沒寫的項目用預設值。這時不讀也不寫
             設定檔，`llm.api_key` 和 workspace 一定要給，也不載入 Portal 工具。
         builtin_tools：可以用的內建工具。省略是預設的全部工具，空的名單是沒有內建工具。
+        tool_check：每次執行工具以前呼叫 `tool_check(name, args)`，每一種工具都會問。回傳 None 才會
+            執行；回傳文字就不執行，模型拿到這段原因。它丟出錯誤或回傳別的東西時也不執行。
+        max_tool_rounds：一則回答最多幾個工具輪；省略是不限制。
         """
+        if max_tool_rounds is not None and max_tool_rounds < 1:
+            raise ValueError("max_tool_rounds 要是 1 以上的整數。")
         if config is not None and config_path is not None:
             raise ValueError("config 和 config_path 只能給一個。")
         from_host = config is not None
@@ -1682,6 +1746,8 @@ class Agent:
             host_context_calls=_HOST_CONTEXT_CALLS,
             from_host=from_host,
             builtin_names=None if builtin_tools is None else tuple(builtin_tools),
+            tool_check=tool_check,
+            max_tool_rounds=max_tool_rounds,
         )
         store = configure_memory_store(resolved_workspace, activate=not from_host)
 
@@ -1733,6 +1799,58 @@ class Agent:
     def _run_tool(self, name: str, args: dict[str, Any]) -> str:
         return _run_tool(self.runtime.tools, self.runtime.builtin, name, args)
 
+    def _denied_by_check(self, name: str, args: dict[str, Any]) -> str | None:
+        """問工具檢查；回傳給模型的拒絕文字，None 是可以執行。"""
+        check = self.runtime.tool_check
+        if check is None:
+            return None
+        try:
+            answer: Any = check(name, copy.deepcopy(args))
+        except (Exception, asyncio.CancelledError) as e:
+            print(f"（工具檢查出錯，不執行 {name}：{e!r}）")
+            return f"Error: tool {name} was not run: the tool check failed"
+        if answer is None:
+            return None
+        reason = answer.strip() if isinstance(answer, str) else ""
+        return f"Error: tool {name} was not run: {reason or 'the host denied it'}"
+
+    def _run_chat_tool(
+        self,
+        name: str,
+        args: dict[str, Any],
+        *,
+        stop: StopSignal | None,
+        on_tool_event: Callable[[ToolEvent], None] | None,
+    ) -> str:
+        """通知宿主、問工具檢查，再執行一個工具。"""
+        event_id = uuid.uuid4().hex
+
+        def notify(phase: Literal["start", "end"], **end: Any) -> None:
+            if on_tool_event is None:
+                return
+            try:
+                on_tool_event(ToolEvent(phase, event_id, name, copy.deepcopy(args), **end))
+            except Exception as e:
+                # 通知失敗不可以讓做完的工具結果消失。
+                print(f"（工具事件的通知出錯：{e!r}）")
+
+        status: ToolStatus = "error"
+        result = f"Error running tool {name}"
+        notify("start")
+        try:
+            denied = self._denied_by_check(name, args)
+            if denied is not None:
+                status, result = "denied", denied
+            elif stop is not None and stop.stopped:
+                # 工具檢查可以等很久；等待時宿主可能已經停止。
+                status, result = "stopped", TOOL_STOPPED_RESULT
+            else:
+                result = self._run_tool(name, args)
+                status = "error" if result.startswith("Error") else "ok"
+        finally:
+            notify("end", status=status, result=result)
+        return result
+
     def chat(
         self,
         user_text: str,
@@ -1741,7 +1859,18 @@ class Agent:
         on_token: Callable[[str], None] | None = None,
         on_reasoning: Callable[[str], None] | None = None,
         on_stream_reset: Callable[[], None] | None = None,
+        on_tool_event: Callable[[ToolEvent], None] | None = None,
+        stop: StopSignal | None = None,
     ) -> str:
+        """回答一則訊息，並回傳文字。`end_reason` 是結束的原因：done、stopped 或 round_limit。
+
+        on_tool_event：每個工具開始和結束時各呼叫一次，和其他的 callback 在同一個執行緒。
+        stop：宿主從別的執行緒呼叫 `stop.stop()` 來停止這則回答；每則訊息用新的 `StopSignal`。停止時
+            回傳空字串，沒說完的文字不留在對話裡。模型呼叫會馬上中斷，已經開始的工具會做完。
+        """
+        self.end_reason = None
+        llm: Any = self.llm if stop is None else StoppableModel(self.llm, stop)
+        llm_tools: Any = self.llm_tools if stop is None else StoppableModel(self.llm_tools, stop)
         image_rel = image_path
         media_type: str | None = None
         if image_rel:
@@ -1759,11 +1888,13 @@ class Agent:
 
         session_key = Path(self.session_path).name
         with chat_activity():
-            self._maybe_cross_session_each_chat()
+            # 在這裡停止時，下面的 run_react_turn 不呼叫模型，只記下使用者的訊息。
+            with suppress(Stopped):
+                self._maybe_cross_session_each_chat(llm)
 
             prev_consolidated = self.last_consolidated
             self.last_consolidated = ensure_budget_before_react(
-                self.llm,
+                llm,
                 self.history,
                 self.last_consolidated,
                 history_human,
@@ -1784,8 +1915,9 @@ class Agent:
             system_text = build_system_prompt(self.store, self.runtime)
             past = self.history[self.last_consolidated:]
 
+            end_reasons: list[EndReason] = []
             final_text, turn_messages = run_react_turn(
-                self.llm_tools,
+                llm_tools,
                 system_text,
                 past,
                 human_for_send,
@@ -1793,7 +1925,10 @@ class Agent:
                 on_token=on_token,
                 on_reasoning=on_reasoning,
                 on_stream_reset=on_stream_reset,
-                tool_runner=self._run_tool,
+                tool_runner=partial(self._run_chat_tool, stop=stop, on_tool_event=on_tool_event),
+                stop=stop,
+                max_tool_rounds=self.runtime.max_tool_rounds,
+                on_end=end_reasons.append,
             )
 
             self.history.extend(turn_messages)
@@ -1810,9 +1945,10 @@ class Agent:
                 f"（已寫入 {self.session_path!r}，共 {len(self.history)} 則累積訊息；"
                 f" last_consolidated={self.last_consolidated}。）"
             )
+            self.end_reason = end_reasons[0]
             return final_text
 
-    def _maybe_cross_session_each_chat(self) -> None:
+    def _maybe_cross_session_each_chat(self, llm: Any) -> None:
         dream_cfg = self.config.get("dream", {})
         if not isinstance(dream_cfg, dict):
             return
@@ -1822,7 +1958,7 @@ class Agent:
             return
         from peas_agent.dream import Dream
 
-        Dream(self.workspace, self.config, self.llm, store=self.store)._cross_session(
+        Dream(self.workspace, self.config, llm, store=self.store)._cross_session(
             self.session_path
         )
 

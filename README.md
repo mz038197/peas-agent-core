@@ -103,6 +103,20 @@ agent = Agent.create(
 
 - `config`：格式和 `config.json` 相同，沒寫的項目用預設值。這時不讀也不寫 `~/.peas-agent/config.json`，`llm.api_key` 和 workspace 一定要給，也不載入 Portal 工具。
 - `builtin_tools`：可以用的內建工具。省略是預設的全部工具，`[]` 是沒有內建工具。
+- `tool_check`：每次執行工具以前呼叫 `tool_check(name, args)`。回傳 `None` 才會執行；回傳文字就不執行，模型拿到這段原因。它丟出錯誤時也不執行。
+- `max_tool_rounds`：一則回答最多幾個工具輪。到了上限還要用工具時，agent 停下來，之後可以請它繼續。
+
+宿主可以看到工具的進度，也可以從別的執行緒停止回答：
+
+```python
+from peas_agent import StopSignal
+
+stop = StopSignal()  # 每則訊息用新的一個
+reply = agent.chat("你好", stop=stop, on_tool_event=lambda e: print(e.phase, e.name, e.status))
+agent.end_reason  # "done"、"stopped" 或 "round_limit"
+```
+
+`stop.stop()` 會中斷模型的呼叫，已經開始的工具會做完。使用者的訊息和做完的工具結果留在對話裡，沒說完的文字不留。
 
 串流 callback（例如 Agent Studio Shell）：`on_token`、`on_reasoning`、`on_stream_reset` 為 optional keyword 參數。
 

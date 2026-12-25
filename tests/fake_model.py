@@ -1,4 +1,4 @@
-"""本機連接埠上的假模型（Chat Completions 格式）。給從 Agent.create / Agent.chat 測的測試用。"""
+"""本機連接埠上的假模型（Chat Completions 和 Responses API 格式）。給從 Agent.create / Agent.chat 測的測試用。"""
 
 from __future__ import annotations
 
@@ -20,6 +20,13 @@ class ToolCall:
 
 
 @dataclass
+class Hang:
+    """假模型的回答：說出 `text` 以後不結束，直到呼叫端關掉連線。空的 `text` 是還沒開始回答。"""
+
+    text: str = ""
+
+
+@dataclass
 class ModelRequest:
     """假模型收到的一次呼叫。"""
 
@@ -32,7 +39,7 @@ class ModelRequest:
 
     @property
     def tool_names(self) -> set[str]:
-        return {t["function"]["name"] for t in self.body.get("tools") or []}
+        return {(t.get("function") or t)["name"] for t in self.body.get("tools") or []}
 
     @property
     def system(self) -> str:
@@ -43,7 +50,7 @@ class ModelRequest:
         return [str(m["content"]) for m in self.body["messages"] if m["role"] == "tool"]
 
 
-Reply = str | list[ToolCall]
+Reply = str | list[ToolCall] | Hang
 
 
 class FakeModel:
@@ -53,6 +60,8 @@ class FakeModel:
         self.base_url = base_url
         self.requests: list[ModelRequest] = []
         self.responder: Callable[[ModelRequest], Reply] = lambda _request: "ok"
+        # 呼叫端關掉了 `Hang` 的連線。
+        self.hang_closed = threading.Event()
 
     def sent_by(self, key: str) -> list[ModelRequest]:
         return [r for r in self.requests if r.key == key]
@@ -87,6 +96,90 @@ def _message(reply: Reply) -> dict[str, Any]:
     }
 
 
+def _response_items(reply: Reply, number: int) -> list[dict[str, Any]]:
+    if isinstance(reply, str):
+        part = {"type": "output_text", "text": reply, "annotations": []}
+        return [
+            {
+                "type": "message",
+                "id": f"msg_{number}",
+                "role": "assistant",
+                "status": "completed",
+                "content": [part],
+            }
+        ]
+    assert isinstance(reply, list)
+    return [
+        {"type": "reasoning", "id": f"rs_{number}", "summary": []},
+        *(
+            {
+                "type": "function_call",
+                "id": f"fc_{number}_{i}",
+                "call_id": f"call_{number}_{i}",
+                "name": c.name,
+                "arguments": json.dumps(c.args),
+                "status": "completed",
+            }
+            for i, c in enumerate(reply)
+        ),
+    ]
+
+
+def _responses_events(request: ModelRequest, reply: Reply, number: int) -> bytes:
+    """Responses API 的串流；`Hang` 只有開頭的部分。"""
+    base = {
+        "id": f"resp_{number}",
+        "object": "response",
+        "created_at": 0,
+        "model": request.model,
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+    }
+    events: list[dict[str, Any]] = [
+        {"type": "response.created", "response": {**base, "status": "in_progress", "output": []}}
+    ]
+    hang = isinstance(reply, Hang)
+    items = _response_items(reply.text if isinstance(reply, Hang) else reply, number)
+    for index, item in enumerate(items):
+        at = {"output_index": index}
+        started = {**item, "status": "in_progress"}
+        if item["type"] == "message":
+            started["content"] = []
+        if item["type"] == "function_call":
+            started["arguments"] = ""
+        events.append({"type": "response.output_item.added", "item": started, **at})
+        if item["type"] == "message":
+            text_at = {"item_id": item["id"], "content_index": 0, **at}
+            text = item["content"][0]["text"]
+            events.append({"type": "response.output_text.delta", "delta": text, "logprobs": [], **text_at})
+        if item["type"] == "function_call":
+            events.append(
+                {
+                    "type": "response.function_call_arguments.delta",
+                    "delta": item["arguments"],
+                    "item_id": item["id"],
+                    **at,
+                }
+            )
+        if not hang:
+            events.append({"type": "response.output_item.done", "item": item, **at})
+    if not hang:
+        usage = {
+            "input_tokens": 1,
+            "output_tokens": 1,
+            "total_tokens": 2,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens_details": {"reasoning_tokens": 0},
+        }
+        done = {**base, "status": "completed", "output": items, "usage": usage}
+        events.append({"type": "response.completed", "response": done})
+    return b"".join(
+        f"event: {e['type']}\ndata: {json.dumps({**e, 'sequence_number': i})}\n\n".encode()
+        for i, e in enumerate(events)
+    )
+
+
 @contextmanager
 def fake_model() -> Iterator[FakeModel]:
     class Handler(BaseHTTPRequestHandler):
@@ -98,7 +191,11 @@ def fake_model() -> Iterator[FakeModel]:
             key = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
             request = ModelRequest(key=key, body=json.loads(raw))
             model.requests.append(request)
-            message = _message(model.responder(request))
+            reply = model.responder(request)
+            if self.path.endswith("/responses") or isinstance(reply, Hang):
+                self.send_stream(request, reply)
+                return
+            message = _message(reply)
             finish = "tool_calls" if message.get("tool_calls") else "stop"
             base = {"id": "fake", "created": 0, "model": request.model}
             if request.body.get("stream"):
@@ -122,6 +219,37 @@ def fake_model() -> Iterator[FakeModel]:
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
+
+        def send_stream(self, request: ModelRequest, reply: Reply) -> None:
+            self.close_connection = True
+            if reply != Hang():
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if self.path.endswith("/responses"):
+                    payload = _responses_events(request, reply, len(model.requests))
+                else:
+                    assert isinstance(reply, Hang)
+                    chunk = {
+                        "id": "fake",
+                        "created": 0,
+                        "model": request.model,
+                        "object": "chat.completion.chunk",
+                        "choices": [{"index": 0, "delta": _message(reply.text)}],
+                    }
+                    payload = f"data: {json.dumps(chunk)}\n\n".encode()
+                self.wfile.write(payload)
+            if isinstance(reply, Hang):
+                self.connection.settimeout(30)
+                try:
+                    closed = self.connection.recv(1) == b""
+                except TimeoutError:
+                    closed = False
+                except OSError:
+                    closed = True
+                if closed:
+                    model.hang_closed.set()
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
