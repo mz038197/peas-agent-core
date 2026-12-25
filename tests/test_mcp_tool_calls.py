@@ -18,7 +18,7 @@ import uvicorn
 from mcp.server.fastmcp import Context, FastMCP, Image
 
 from fake_model import FakeModel, ToolCall, fake_model
-from peas_agent import Agent
+from peas_agent import Agent, StopSignal, ToolEvent
 from peas_agent_mcp.client import fetch_tools_async
 
 CODE_HEADER = "X-VCStage-Code"
@@ -32,6 +32,9 @@ class McpServer:
     def __init__(self, header: str, code: str) -> None:
         self.codes_seen: set[str] = set()
         self.calls: list[str] = []
+        # `slow` 開始時設定 started，等到 go 才結束。
+        self.started = threading.Event()
+        self.go = threading.Event()
         mcp = FastMCP("local", stateless_http=True, json_response=True)
 
         def received(ctx: Context) -> str:
@@ -42,6 +45,15 @@ class McpServer:
             """Double a number."""
             self.calls.append("double")
             return f"{number} * 2 = {number * 2}"
+
+        @mcp.tool()
+        async def slow() -> str:
+            """Wait."""
+            self.started.set()
+            while not self.go.is_set():
+                await asyncio.sleep(0.01)
+            self.calls.append("slow")
+            return "slow is done"
 
         @mcp.tool()
         def repeat_header(ctx: Context) -> str:
@@ -413,6 +425,73 @@ def test_a_host_mcp_tool_wins_over_portal_and_workspace_tools(
         assert portal.calls == []
     assert server.calls == ["double"]
     assert model.requests[-1].tool_results == ["from the server", "1 * 2 = 2"]
+
+
+# --- 工具檢查、事件和停止 -----------------------------------------------------
+
+
+def test_the_check_and_the_events_cover_mcp_tools(
+    model: FakeModel, server: McpServer, tmp_path: Path
+) -> None:
+    events: list[ToolEvent] = []
+    agent = host_agent(
+        model,
+        tmp_path,
+        mcp_servers={"my-tools": given(server)},
+        tool_check=lambda name, args: "太大了" if args.get("number", 0) > 9 else None,
+    )
+    model.script(
+        [
+            ToolCall("double", {"number": 10}),
+            ToolCall("double", {"number": 9}),
+            ToolCall("fail_with_header"),
+        ],
+        "done",
+    )
+    assert agent.chat("go", on_tool_event=events.append) == "done"
+
+    assert server.calls == ["double"]
+    refused, allowed, failed = model.requests[-1].tool_results
+    assert "太大了" in refused
+    assert allowed == "9 * 2 = 18"
+    assert [(e.phase, e.name, e.status) for e in events] == [
+        ("start", "double", None),
+        ("end", "double", "denied"),
+        ("start", "double", None),
+        ("end", "double", "ok"),
+        ("start", "fail_with_header", None),
+        ("end", "fail_with_header", "error"),
+    ]
+    assert [e.result for e in events if e.phase == "end"] == [refused, allowed, failed]
+    assert CODE not in repr(events)
+
+
+def test_a_stop_lets_the_running_mcp_tool_finish_and_starts_no_other(
+    model: FakeModel, server: McpServer, tmp_path: Path
+) -> None:
+    agent = host_agent(model, tmp_path, mcp_servers={"my-tools": given(server)})
+    model.script([ToolCall("slow"), ToolCall("double", {"number": 1})], "never")
+    stop = StopSignal()
+    events: list[ToolEvent] = []
+
+    def stop_during_the_tool() -> None:
+        if server.started.wait(20):
+            stop.stop()
+        server.go.set()
+
+    helper = threading.Thread(target=stop_during_the_tool)
+    helper.start()
+    assert agent.chat("go", stop=stop, on_tool_event=events.append) == ""
+    helper.join()
+
+    assert agent.end_reason == "stopped"
+    assert server.calls == ["slow"]
+    assert [(e.phase, e.name, e.status) for e in events] == [
+        ("start", "slow", None),
+        ("end", "slow", "ok"),
+    ]
+    assert events[-1].result == "slow is done"
+    assert len(model.requests) == 1
 
 
 # --- 金鑰和驗證碼 -----------------------------------------------------------
