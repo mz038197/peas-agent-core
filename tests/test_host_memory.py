@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from collections.abc import Iterator
 from pathlib import Path
@@ -390,3 +391,72 @@ def test_a_session_file_with_broken_lines_still_opens(
         make_agent(model, tmp_path, session_file=file).chat("還在嗎")
         assert "第一個新問題" in sent_text(model.requests[-1])
         assert "第0則" in sent_text(model.requests[-1])
+
+
+# --- 存檔失敗 ---------------------------------------------------------------
+
+
+def files_beside(file: Path) -> list[str]:
+    return [p.name for p in file.parent.iterdir()]
+
+
+def test_a_save_that_fails_while_writing_keeps_the_old_file(
+    model: FakeModel, tmp_path: Path
+) -> None:
+    file = tmp_path / "chats" / "chat.jsonl"
+    make_agent(model, tmp_path, session_file=file).chat("第一句")
+    before = file.read_bytes()
+
+    # 半個字元不能寫成 UTF-8，所以存檔在寫到一半時失敗。
+    model.responder = lambda _request: "\ud800"
+    with pytest.raises(UnicodeEncodeError):
+        make_agent(model, tmp_path, session_file=file).chat("第二句", on_token=lambda _t: None)
+    assert file.read_bytes() == before
+    assert files_beside(file) == ["chat.jsonl"]
+
+
+@pytest.mark.parametrize("failures", [2, None])
+def test_a_save_waits_a_short_time_for_a_program_that_reads_the_file(
+    model: FakeModel, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failures: int | None
+) -> None:
+    """`failures` 是換檔失敗的次數；None 是一直失敗。"""
+    file = tmp_path / "chats" / "chat.jsonl"
+    agent = make_agent(model, tmp_path, session_file=file)
+    agent.chat("第一句")
+    before = file.read_bytes()
+    calls = 0
+
+    def busy_replace(source: Any, target: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if failures is None or calls <= failures:
+            raise PermissionError("另一個程式正在讀這個檔案")
+        real_replace(source, target)
+
+    real_replace = os.replace
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", busy_replace)
+        if failures is None:
+            with pytest.raises(PermissionError):
+                agent.chat("第二句")
+            assert file.read_bytes() == before
+        else:
+            assert agent.chat("第二句") == "ok"
+            assert "第二句" in file.read_text(encoding="utf-8")
+    assert files_beside(file) == ["chat.jsonl"]
+
+    # 之後的存檔包含上一次沒有存到的訊息。
+    agent.chat("第三句")
+    saved = file.read_text(encoding="utf-8")
+    assert all(text in saved for text in ("第一句", "第二句", "第三句"))
+
+
+def test_the_next_save_removes_what_a_killed_program_left(
+    model: FakeModel, tmp_path: Path
+) -> None:
+    file = tmp_path / "chats" / "chat.jsonl"
+    file.parent.mkdir()
+    (file.parent / "chat.jsonl.tmp").write_text("寫到一半", encoding="utf-8")
+    make_agent(model, tmp_path, session_file=file).chat("第一句")
+    assert files_beside(file) == ["chat.jsonl"]
+    assert "寫到一半" not in file.read_text(encoding="utf-8")

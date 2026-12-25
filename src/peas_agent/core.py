@@ -17,6 +17,7 @@ import platform
 import re
 import shutil
 import threading
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -840,6 +841,35 @@ def _message_to_jsonl_line(m: BaseMessage) -> str | None:
     return json.dumps(row, ensure_ascii=False)
 
 
+# Dream 的執行緒也會存對話檔；暫存檔的名稱固定，所以一次只存一個。
+_SESSION_SAVE_LOCK = threading.Lock()
+SESSION_REPLACE_TRIES = 20
+SESSION_REPLACE_WAIT = 0.05
+
+
+def _write_session_file(path: str, text: str) -> None:
+    """先寫旁邊的暫存檔再換過去；程式中途結束時，原本的對話檔還是完整的。"""
+    target = os.path.realpath(path)
+    # 名稱固定：上次中途結束留下的暫存檔，這次會用掉。
+    temporary = f"{target}.tmp"
+    with _SESSION_SAVE_LOCK:
+        try:
+            with open(temporary, "w", encoding="utf-8") as f:
+                f.write(text)
+            for attempt in range(1, SESSION_REPLACE_TRIES + 1):
+                try:
+                    os.replace(temporary, target)
+                    return
+                except PermissionError:
+                    # Windows：另一個程式正在讀對話檔時不能換，等一下再試。
+                    if attempt == SESSION_REPLACE_TRIES:
+                        raise
+                    time.sleep(SESSION_REPLACE_WAIT)
+        except BaseException:
+            Path(temporary).unlink(missing_ok=True)
+            raise
+
+
 def save_session_jsonl(
     path: str,
     messages: list[BaseMessage],
@@ -864,11 +894,7 @@ def save_session_jsonl(
         if line is not None:
             lines.append(line)
 
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
-        if lines:
-            f.write("\n")
-
+    _write_session_file(path, "\n".join(lines) + "\n")
     return meta
 
 
