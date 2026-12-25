@@ -4,10 +4,16 @@
 ## Roots
 
 Agent workspace: {{ workspace_path }}
+{% if long_term_memory %}
 - Durable agent files live here: `SOUL.md`, `USER.md`, `AGENTS.md`, `memory/`, `sessions/`, `skills/`, and `tools/`.
 - Edit this directory only when changing agent behavior, user preferences, memory, custom skills, or custom tools.
 - Long-term memory: {{ workspace_path }}/memory/MEMORY.md
 - History log: {{ workspace_path }}/memory/history.jsonl
+{% else %}
+- Durable agent files live here: `AGENTS.md`, `skills/`, and `tools/`.
+- Edit this directory only when changing agent behavior, custom skills, or custom tools.
+- You have no long-term memory. Each chat is separate, and you cannot remember anything for another chat.
+{% endif %}
 - Custom skills: {{ workspace_path }}/skills/{% raw %}{skill-name}{% endraw %}/SKILL.md
 - Builtin skills: {{ workspace_path }}/builtin_skills/{% raw %}{skill-name}{% endraw %}/SKILL.md
 - Custom tools: {{ workspace_path }}/tools/{% raw %}{tool-name}{% endraw %}.py or tools/{% raw %}{tool-name}{% endraw %}/tool.py

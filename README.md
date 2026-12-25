@@ -105,6 +105,9 @@ agent = Agent.create(
 - `builtin_tools`：可以用的內建工具。省略是預設的全部工具，`[]` 是沒有內建工具。
 - `tool_check`：每次執行工具以前呼叫 `tool_check(name, args)`。回傳 `None` 才會執行；回傳文字就不執行，模型拿到這段原因。它丟出錯誤時也不執行。
 - `max_tool_rounds`：一則回答最多幾個工具輪。到了上限還要用工具時，agent 停下來，之後可以請它繼續。
+- `long_term_memory=False`：每個對話分開。不啟動 Dream，不讀也不寫 workspace 的記憶，也不讀 `SOUL.md` 和 `USER.md`。對話太長時，摘要取代最舊的部分，只存在那個對話。
+- `session_file`：對話檔的路徑。省略時存在 workspace 的 `sessions/`。
+- `save_session=False`：不讀也不寫對話檔。
 
 宿主可以看到工具的進度，也可以從別的執行緒停止回答：
 

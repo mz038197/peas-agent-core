@@ -362,11 +362,12 @@ def test_stop_during_the_check_does_not_start_the_tool(
     assert len(model.requests) == 1
 
 
+@pytest.mark.parametrize("long_term_memory", [True, False])
 def test_stop_during_the_summary_call(
-    model: FakeModel, create: Callable[..., Agent]
+    model: FakeModel, create: Callable[..., Agent], long_term_memory: bool
 ) -> None:
     """對話太長時先呼叫模型寫摘要；停止也中斷它，不重試，也不把對話當作已經整理。"""
-    agent = create(config={"token_budget": 60000})
+    agent = create(config={"token_budget": 60000}, long_term_memory=long_term_memory)
     model.script("x" * 40000)
     agent.chat("long")
 
@@ -385,7 +386,7 @@ def test_stop_during_the_summary_call(
     assert agent.last_consolidated == 0
 
     # 下一則訊息再寫一次摘要，然後正常回答。
-    model.script("summary", "answer")
+    model.responder = lambda r: "answer" if r.body.get("stream") else "summary"
     assert agent.chat("third", stop=StopSignal()) == "answer"
     assert agent.end_reason == "done"
     assert transcript(model.requests[-1])[-1] == ("user", "third")
