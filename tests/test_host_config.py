@@ -1,0 +1,496 @@
+"""宿主交付設定、金鑰和內建工具名單；每個 agent 用自己的那一份。"""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import pytest
+from langchain_core.tools import tool
+
+from fake_model import FakeModel, ModelRequest, ToolCall, fake_model
+from peas_agent import Agent, set_host_context
+
+WAIT = 20
+# 新的 workspace 範本裡的 Workspace 工具；內建工具的名單不管它。
+TEMPLATE_TOOL = "example_add"
+
+
+@pytest.fixture
+def model() -> Iterator[FakeModel]:
+    with fake_model() as server:
+        yield server
+
+
+@pytest.fixture
+def project(tmp_path: Path) -> Path:
+    root = tmp_path / "project"
+    root.mkdir()
+    return root
+
+
+@pytest.fixture(autouse=True)
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """使用者家目錄的 .peas-agent；一開始不存在。"""
+    root = tmp_path / "home" / ".peas-agent"
+    monkeypatch.setattr("peas_agent.core.DATA_DIR", root)
+    monkeypatch.setattr("peas_agent.core.CONFIG_PATH", root / "config.json")
+    monkeypatch.setattr("peas_agent.core.DEFAULT_WORKSPACE", root / "workspace")
+    for name in ("VCR_API_KEY", "OPENAI_API_KEY", "BRAVE_API_KEY", "TAVILY_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    return root
+
+
+def host_config(model: FakeModel, key: str | None = "host-key", **extra: Any) -> dict[str, Any]:
+    llm = {"model": f"model-of-{key}", "base_url": model.base_url, "use_responses_api": False}
+    if key is not None:
+        llm["api_key"] = key
+    return {"llm": llm, "dream": {"enabled": False}, **extra}
+
+
+def write_config(path: Path, config: dict[str, Any]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(config), encoding="utf-8")
+    return path
+
+
+def add_whoami_tool(workspace: Path, answer: str) -> None:
+    tools = workspace / "tools"
+    tools.mkdir(parents=True, exist_ok=True)
+    (tools / "whoami.py").write_text(
+        "from langchain_core.tools import tool\n\n"
+        "@tool\ndef whoami() -> str:\n"
+        f'    """Who."""\n    return "{answer}"\n',
+        encoding="utf-8",
+    )
+
+
+def together(*jobs: Callable[[], Any]) -> list[Any]:
+    with ThreadPoolExecutor(len(jobs)) as pool:
+        futures = [pool.submit(job) for job in jobs]
+        return [f.result(timeout=WAIT * 3) for f in futures]
+
+
+# --- 同時回答 ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("given_by", ["host", "config_path"])
+def test_two_agents_answer_at_the_same_time_with_their_own_state(
+    model: FakeModel, project: Path, tmp_path: Path, given_by: str
+) -> None:
+    agents: dict[str, Agent] = {}
+    for key, tools in (("key-a", ["read_file"]), ("key-b", ["read_file", "list_dir"])):
+        workspace = tmp_path / key
+        add_whoami_tool(workspace, f"tool of {key}")
+        (workspace / "note.txt").write_text(f"note of {key}", encoding="utf-8")
+        config = host_config(model, key)
+        source: dict[str, Any] = (
+            {"config": config}
+            if given_by == "host"
+            else {"config_path": write_config(tmp_path / f"{key}.json", config)}
+        )
+        agents[key] = Agent.create(
+            workspace=workspace,
+            project_root=project,
+            host_context=f"context of {key}",
+            builtin_tools=tools,
+            **source,
+        )
+
+    both_are_answering = threading.Barrier(2)
+
+    def respond(request: ModelRequest) -> Any:
+        both_are_answering.wait(WAIT)
+        if not request.tool_results:
+            return [ToolCall("whoami"), ToolCall("read_file", {"path": "note.txt"})]
+        return f"answer for {request.key}"
+
+    model.responder = respond
+    answers = together(*(lambda a=a: a.chat("hi") for a in agents.values()))
+
+    assert answers == ["answer for key-a", "answer for key-b"]
+    expected_tools = {
+        "key-a": {TEMPLATE_TOOL, "whoami", "read_file"},
+        "key-b": {TEMPLATE_TOOL, "whoami", "read_file", "list_dir"},
+    }
+    for key in agents:
+        first, second = model.sent_by(key)
+        assert first.model == second.model == f"model-of-{key}"
+        assert first.tool_names == expected_tools[key]
+        assert f"context of {key}" in first.system
+        assert str((tmp_path / key).resolve()) in first.system
+        assert second.tool_results == [f"tool of {key}", f"1| note of {key}"]
+
+
+def test_a_running_command_does_not_block_another_agent(
+    model: FakeModel, project: Path, tmp_path: Path
+) -> None:
+    """一個 agent 的指令等另一個 agent 寫出檔案才結束。"""
+    (project / "wait.py").write_text(
+        "import pathlib, sys, time\n"
+        "for _ in range(150):\n"
+        "    if pathlib.Path('go.txt').exists():\n"
+        "        print('saw the file'); sys.exit()\n"
+        "    time.sleep(0.1)\n"
+        "print('gave up')\n",
+        encoding="utf-8",
+    )
+    waiter = Agent.create(
+        config=host_config(model, "waiter"),
+        workspace=tmp_path / "waiter",
+        project_root=project,
+        builtin_tools=["exec"],
+    )
+    writer = Agent.create(
+        config=host_config(model, "writer"),
+        workspace=tmp_path / "writer",
+        project_root=project,
+        builtin_tools=["write_file"],
+    )
+
+    def respond(request: ModelRequest) -> Any:
+        if request.tool_results:
+            return "done"
+        if request.key == "waiter":
+            return [ToolCall("exec", {"command": f'"{sys.executable}" wait.py'})]
+        return [ToolCall("write_file", {"path": "go.txt", "content": "go"})]
+
+    model.responder = respond
+    together(lambda: waiter.chat("wait"), lambda: writer.chat("write"))
+
+    assert model.sent_by("waiter")[-1].tool_results == ["exit_code=0\nsaw the file"]
+
+
+def test_each_agent_uses_its_own_project_root_and_command_timeout(
+    model: FakeModel, tmp_path: Path
+) -> None:
+    agents = {}
+    for key, timeout in (("short", 1), ("long", 60)):
+        root = tmp_path / f"project-{key}"
+        (root / "sub").mkdir(parents=True)
+        (root / "sleep.py").write_text(
+            "import os, time\ntime.sleep(2)\nprint(os.path.basename(os.getcwd()))\n",
+            encoding="utf-8",
+        )
+        agents[key] = Agent.create(
+            config=host_config(model, key, exec={"default_timeout": timeout}),
+            workspace=tmp_path / key,
+            project_root=root,
+            builtin_tools=["exec"],
+        )
+    command = f'"{sys.executable}" sleep.py'
+    model.script(
+        [
+            ToolCall("exec", {"command": command}),
+            ToolCall("exec", {"command": "echo hi", "cwd": "missing"}),
+            ToolCall("exec", {"command": "echo hi", "cwd": "sub"}),
+        ],
+        "done",
+    )
+    together(*(lambda a=a: a.chat("go") for a in agents.values()))
+
+    short = model.sent_by("short")[-1].tool_results
+    long = model.sent_by("long")[-1].tool_results
+    assert "timed out" in short[0]
+    assert long[0] == "exit_code=0\nproject-long"
+    assert short[1] == long[1] == "Error: not a directory: missing"
+    assert short[2] == long[2] == "exit_code=0\nhi"
+
+
+def test_web_search_uses_the_settings_of_its_own_agent(model: FakeModel, tmp_path: Path) -> None:
+    agents = [
+        Agent.create(
+            config=host_config(model, key, tools={"web": {"search": {"provider": f"by-{key}"}}}),
+            workspace=tmp_path / key,
+            builtin_tools=["web_search"],
+        )
+        for key in ("key-a", "key-b")
+    ]
+    model.script([ToolCall("web_search", {"query": "x"})] * 20, "done")
+
+    together(*(lambda a=a: a.chat("search") for a in agents))
+
+    for key in ("key-a", "key-b"):
+        assert set(model.sent_by(key)[-1].tool_results) == {
+            f"Error: unknown search provider 'by-{key}'"
+        }
+
+
+def test_read_image_asks_the_model_of_its_own_agent(
+    model: FakeModel, project: Path, tmp_path: Path
+) -> None:
+    (project / "shot.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    agents = [
+        Agent.create(
+            config=host_config(model, key),
+            workspace=tmp_path / key,
+            project_root=project,
+            builtin_tools=["read_image"],
+        )
+        for key in ("key-a", "key-b")
+    ]
+    model.script(
+        [ToolCall("read_image", {"path": "shot.png", "question": "what"})], "a cat", "done"
+    )
+
+    assert agents[0].chat("look") == "done"
+
+    assert not model.sent_by("key-b")
+    assert model.sent_by("key-a")[-1].tool_results == [
+        "[read_image: shot.png]\nQuestion: what\nAnalysis:\na cat"
+    ]
+
+
+def test_attached_image_comes_from_the_agents_own_project(
+    model: FakeModel, tmp_path: Path
+) -> None:
+    agents = []
+    for key in ("key-a", "key-b"):
+        root = tmp_path / f"project-{key}"
+        root.mkdir()
+        if key == "key-a":
+            (root / "shot.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        agents.append(
+            Agent.create(
+                config=host_config(model, key), workspace=tmp_path / key, project_root=root
+            )
+        )
+
+    agents[0].chat("look", image_path="shot.png")
+
+    content = model.sent_by("key-a")[0].body["messages"][-1]["content"]
+    assert [block["type"] for block in content] == ["text", "image_url"]
+
+
+# --- 宿主交付設定 -----------------------------------------------------------
+
+
+def test_host_config_does_not_touch_the_home_config(
+    model: FakeModel, project: Path, tmp_path: Path, home: Path
+) -> None:
+    config = host_config(model)
+    given = json.loads(json.dumps(config))
+
+    agent = Agent.create(config=config, workspace=tmp_path / "ws", project_root=project)
+    assert agent.chat("hi") == "ok"
+    assert not home.exists()
+    assert config == given
+
+    path = write_config(home / "config.json", {"llm": {"api_key": "home-key", "model": "home"}})
+    before = path.read_bytes()
+    Agent.create(config=config, workspace=tmp_path / "ws", project_root=project).chat("hi")
+    assert path.read_bytes() == before
+    assert {r.key for r in model.requests} == {"host-key"}
+
+
+@pytest.mark.parametrize("key", [None, "", "   "])
+def test_missing_host_key_is_an_error_and_no_other_key_is_used(
+    model: FakeModel,
+    project: Path,
+    tmp_path: Path,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    key: str | None,
+) -> None:
+    write_config(home / "config.json", {"llm": {"api_key": "home-key"}})
+    monkeypatch.setenv("OPENAI_API_KEY", "env-key")
+    monkeypatch.setenv("VCR_API_KEY", "env-key")
+    (project / ".env").write_text("OPENAI_API_KEY=dotenv-key\n", encoding="utf-8")
+    monkeypatch.chdir(project)
+
+    with pytest.raises(RuntimeError, match="宿主沒有交付模型的金鑰") as error:
+        Agent.create(
+            config=host_config(model, key), workspace=tmp_path / "ws", project_root=project
+        )
+
+    assert "home-key" not in str(error.value)
+    assert not (tmp_path / "ws").exists()
+    assert model.requests == []
+
+
+def test_host_config_needs_a_workspace_from_the_host(
+    model: FakeModel, tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PEAS_AGENT_WORKSPACE", str(tmp_path / "env-ws"))
+    with pytest.raises(ValueError, match="workspace"):
+        Agent.create(config=host_config(model))
+    assert not home.exists()
+
+    agent = Agent.create(config=host_config(model, workspace=str(tmp_path / "ws")))
+    assert agent.workspace == (tmp_path / "ws").resolve()
+
+
+def test_config_and_config_path_cannot_be_given_together(
+    model: FakeModel, tmp_path: Path
+) -> None:
+    path = write_config(tmp_path / "config.json", host_config(model))
+    with pytest.raises(ValueError, match="config_path"):
+        Agent.create(config=host_config(model), config_path=path, workspace=tmp_path / "ws")
+
+
+def test_host_agent_does_not_reload_from_a_file(
+    model: FakeModel, tmp_path: Path, home: Path
+) -> None:
+    write_config(home / "config.json", {"llm": {"api_key": "home-key"}})
+    agent = Agent.create(config=host_config(model), workspace=tmp_path / "ws")
+    with pytest.raises(RuntimeError, match="宿主"):
+        agent.reload_llm_config()
+    agent.chat("hi")
+    assert {r.key for r in model.requests} == {"host-key"}
+
+
+def test_portal_tools_with_the_environment_key_are_not_for_a_host_config(
+    model: FakeModel, project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @tool
+    def gmail_send_email(text: str) -> str:
+        """Send."""
+        return text
+
+    async def fetch(_connections: dict) -> list:
+        return [gmail_send_email]
+
+    monkeypatch.setattr("peas_agent_mcp.registry.fetch_tools_async", fetch)
+    monkeypatch.setenv("VCR_API_KEY", "env-key")
+
+    Agent.create(
+        config=host_config(model, "host"), workspace=tmp_path / "a", project_root=project
+    ).chat("hi")
+    Agent.create(
+        config_path=write_config(tmp_path / "c.json", host_config(model, "file")),
+        workspace=tmp_path / "b",
+        project_root=project,
+    ).chat("hi")
+
+    assert "gmail_send_email" not in model.sent_by("host")[0].tool_names
+    assert "gmail_send_email" in model.sent_by("file")[0].tool_names
+
+
+# --- 內建工具的名單 ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("allowed", "visible", "written"),
+    [
+        (["read_file"], {"read_file"}, False),
+        ([], set(), False),
+        (["read_file", "write_file"], {"read_file", "write_file"}, True),
+    ],
+)
+def test_only_listed_builtin_tools_are_visible_and_run(
+    model: FakeModel,
+    project: Path,
+    tmp_path: Path,
+    allowed: list[str],
+    visible: set[str],
+    written: bool,
+) -> None:
+    agent = Agent.create(
+        config=host_config(model),
+        workspace=tmp_path / "ws",
+        project_root=project,
+        builtin_tools=allowed,
+    )
+    model.script([ToolCall("write_file", {"path": "out.txt", "content": "x"})], "done")
+
+    assert agent.chat("write") == "done"
+
+    assert model.requests[0].tool_names == visible | {TEMPLATE_TOOL}
+    assert (project / "out.txt").exists() is written
+    result = model.requests[-1].tool_results[0]
+    assert result == ("wrote 1 characters to out.txt" if written else "Error: unknown tool 'write_file'")
+
+
+def test_unknown_builtin_tool_name_is_an_error(model: FakeModel, tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="no_such_tool"):
+        Agent.create(
+            config=host_config(model),
+            workspace=tmp_path / "ws",
+            builtin_tools=["no_such_tool"],
+        )
+
+
+def test_builtin_tools_do_not_take_a_key_from_the_environment(
+    model: FakeModel, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VCR_API_KEY", "env-key")
+    monkeypatch.setenv("TAVILY_API_KEY", "env-key")
+
+    def create(tools: dict[str, Any], names: list[str] | None = None) -> Agent:
+        return Agent.create(
+            config=host_config(model, tools=tools), workspace=tmp_path / "ws", builtin_tools=names
+        )
+
+    create({}).chat("hi")
+    assert "generate_image" not in model.requests[-1].tool_names
+    assert "web_search" in model.requests[-1].tool_names
+
+    with pytest.raises(RuntimeError, match="tools.image.apiKey"):
+        create({}, ["generate_image"])
+    with pytest.raises(RuntimeError, match="tools.web.search.apiKey"):
+        create({"web": {"search": {"provider": "tavily"}}})
+
+    create({"image": {"apiKey": "k"}, "web": {"search": {"provider": "tavily", "apiKey": "k"}}}).chat("hi")
+    assert {"generate_image", "web_search"} <= model.requests[-1].tool_names
+
+
+# --- 沒有打開時不變 ---------------------------------------------------------
+
+
+def test_agents_from_a_file_keep_the_current_behavior(
+    model: FakeModel, project: Path, tmp_path: Path, home: Path
+) -> None:
+    write_config(home / "config.json", host_config(model, "home-key"))
+    agent = Agent.create(workspace=tmp_path / "ws", project_root=project)
+
+    set_host_context("room context")
+    Agent.create(workspace=tmp_path / "later", project_root=project, host_context="later context")
+    agent.chat("hi")
+
+    request = model.requests[0]
+    assert request.key == "home-key"
+    assert "room context" in request.system
+    assert {"read_file", "write_file", "edit_file", "list_dir", "exec"} <= request.tool_names
+
+    write_config(home / "config.json", host_config(model, "new-key"))
+    agent.reload_llm_config()
+    agent.chat("hi")
+    assert model.requests[-1].key == "new-key"
+    set_host_context(None)
+
+
+def test_host_agent_leaves_the_settings_of_a_file_agent_alone(
+    model: FakeModel, project: Path, tmp_path: Path
+) -> None:
+    """設定檔的 agent 建立後，宿主的 agent 不會改到它的 context 或 peas-tools.json。"""
+    (project / "peas-tools.json").write_text(
+        json.dumps({"tools": {"web": {"enable": False}}}), encoding="utf-8"
+    )
+    from peas_agent_tools.tools_config import reset_tools_config_for_tests
+
+    reset_tools_config_for_tests()
+    try:
+        Agent.create(
+            config=host_config(model, "host"),
+            workspace=tmp_path / "host",
+            project_root=project,
+            host_context="host context",
+        ).chat("hi")
+        Agent.create(
+            config_path=write_config(tmp_path / "c.json", host_config(model, "file")),
+            workspace=tmp_path / "file",
+            project_root=project,
+        ).chat("hi")
+    finally:
+        reset_tools_config_for_tests()
+
+    host, file = model.sent_by("host")[0], model.sent_by("file")[0]
+    assert "web_search" in host.tool_names
+    assert "web_search" not in file.tool_names
+    assert "host context" in host.system
+    assert "host context" not in file.system

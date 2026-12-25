@@ -91,6 +91,19 @@ agent = Agent.create(workspace="./my-workspace", session_name="chat.jsonl")
 reply = agent.chat("你好")
 ```
 
+宿主（建立並控制 agent 的程式）可以直接交付設定和內建工具的名單。同一個程式裡的 agent 可以同時回答，各自用自己的設定：
+
+```python
+agent = Agent.create(
+    config={"llm": {"api_key": key, "model": "gpt-5.4-mini"}},
+    workspace="./agents/helper",
+    builtin_tools=["read_file", "list_dir"],
+)
+```
+
+- `config`：格式和 `config.json` 相同，沒寫的項目用預設值。這時不讀也不寫 `~/.peas-agent/config.json`，`llm.api_key` 和 workspace 一定要給，也不載入 Portal 工具。
+- `builtin_tools`：可以用的內建工具。省略是預設的全部工具，`[]` 是沒有內建工具。
+
 串流 callback（例如 Agent Studio Shell）：`on_token`、`on_reasoning`、`on_stream_reset` 為 optional keyword 參數。
 
 ## 開發

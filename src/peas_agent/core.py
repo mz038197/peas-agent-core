@@ -4,7 +4,7 @@ Agent Workshop 核心（agent_core.py）— WG-12～21 邏輯 + WG-22 `Agent` �
 對齊 `challenges-agent-workshop.md`（**WG-12～22**）；CLI 進入點見 **`main.py`**。
 學生 CLI 進入點：**`main.py`**（`from agent_core import Agent`）。
 
-公開 API：`Agent.create(workspace=..., session_name=..., config_path=...)`、`Agent.chat(user_text, *, image_path=..., on_token=..., on_reasoning=..., on_stream_reset=...)`、`Agent.reload_llm_config()`
+公開 API：`Agent.create(workspace=..., session_name=..., config_path=..., config=..., builtin_tools=...)`、`Agent.chat(user_text, *, image_path=..., on_token=..., on_reasoning=..., on_stream_reset=...)`、`Agent.reload_llm_config()`
 """
 
 from __future__ import annotations
@@ -15,8 +15,10 @@ import os
 import platform
 import re
 import shutil
+import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -35,7 +37,6 @@ from langchain_openai import ChatOpenAI
 from peas_agent_tools import (
     ToolSettings,
     configure,
-    configure_web,
     discover_project_root,
     get_builtin_tools,
     guess_media_type,
@@ -47,6 +48,7 @@ from peas_agent_tools.paths import (
 )
 from peas_agent_tools.paths import resolve_project_path as _tools_resolve_project_path
 from peas_agent_skills import SkillsLoader, build_skills_summary
+from peas_agent.builtin_tools import BuiltinTools, build_builtin_tools, resolve_under
 from peas_agent.prompt_templates import (
     load_bundled_template,
     render_template,
@@ -70,12 +72,56 @@ CONFIG_PATH = DATA_DIR / "config.json"
 DEFAULT_WORKSPACE = DATA_DIR / "workspace"
 _ACTIVE_CONFIG: dict[str, Any] = {}
 _RUNTIME_HOST_CONTEXT: str = ""
+# 最後一次 set_host_context() 的內容和被呼叫的次數；建立 agent 不會改到它們。
+_SHARED_HOST_CONTEXT = ""
+_HOST_CONTEXT_CALLS = 0
 
 
 def set_host_context(text: str | None) -> None:
-    """Set optional host-environment overlay injected into build_system_prompt()."""
-    global _RUNTIME_HOST_CONTEXT
-    _RUNTIME_HOST_CONTEXT = (text or "").strip()
+    """Set optional host-environment overlay injected into build_system_prompt().
+
+    Applies to every existing agent, except the agents created with `config`.
+    """
+    global _RUNTIME_HOST_CONTEXT, _SHARED_HOST_CONTEXT, _HOST_CONTEXT_CALLS
+    _RUNTIME_HOST_CONTEXT = _SHARED_HOST_CONTEXT = (text or "").strip()
+    _HOST_CONTEXT_CALLS += 1
+
+
+@dataclass
+class AgentRuntime:
+    """一個 agent 自己的設定、工具和技能。模組的全域變數只留給不經過 `Agent` 的呼叫。"""
+
+    workspace: Path
+    project_root: Path
+    # 裡面有金鑰，所以不印出來。
+    config: dict[str, Any] = field(repr=False)
+    skills_loader: SkillsLoader | None
+    tools_loader: ToolsLoader | None
+    host_context: str = ""
+    # 建立時 set_host_context() 被呼叫過的次數；之後再被呼叫時，改用新的內容。
+    host_context_calls: int = 0
+    # True：設定由宿主交付，不從設定檔、環境變數或 Portal 設定找別的。
+    from_host: bool = False
+    # 宿主給的內建工具名單；None 是預設的全部工具。
+    builtin_names: tuple[str, ...] | None = None
+    # 下面兩個由 _load_tools() 填入。
+    builtin: BuiltinTools | None = None
+    tools: dict[str, Any] = field(default_factory=dict)
+
+    def current_host_context(self) -> str:
+        if self.from_host or self.host_context_calls == _HOST_CONTEXT_CALLS:
+            return self.host_context
+        return _SHARED_HOST_CONTEXT
+
+    def with_config(self, config: dict[str, Any]) -> AgentRuntime:
+        return replace(
+            self,
+            config=config,
+            skills_loader=SkillsLoader(self.workspace),
+            tools_loader=ToolsLoader(self.workspace),
+            builtin=None,
+            tools={},
+        )
 
 
 def _get_config_path() -> Path:
@@ -180,6 +226,29 @@ def _load_config_at(path: Path, *, create_if_missing: bool = False) -> dict[str,
 
 def _ensure_config() -> dict[str, Any]:
     return _load_config_at(_get_config_path(), create_if_missing=True)
+
+
+def _host_config(given: Mapping[str, Any]) -> dict[str, Any]:
+    """補上預設值，不讀也不寫任何檔案。沒有模型的金鑰時回報錯誤。"""
+    config = copy.deepcopy(dict(given))
+    llm = config.get("llm")
+    key = llm.get("api_key") if isinstance(llm, dict) else None
+    if not isinstance(key, str) or not key.strip():
+        raise RuntimeError("宿主沒有交付模型的金鑰（config 的 llm.api_key）。")
+    defaults = _default_config()
+    # 預設的 workspace 在使用者家目錄；宿主要自己指定。
+    del defaults["workspace"]
+    # 空的 base_url 會讓 client 改讀環境變數。
+    if not str(llm.get("base_url") or "").strip():
+        llm["base_url"] = defaults["llm"]["base_url"]
+    return _merge_config_defaults(config, defaults)[0]
+
+
+def _host_workspace(workspace: str | Path | None, config: dict[str, Any]) -> Path:
+    chosen = workspace or config.get("workspace")
+    if not chosen:
+        raise ValueError("宿主交付 config 時，也要指定 workspace。")
+    return Path(str(chosen)).expanduser().resolve()
 
 
 def _resolve_workspace(
@@ -299,9 +368,9 @@ def _build_dream_llm(config: dict[str, Any]) -> ChatOpenAI:
     return _build_llm(config, model=model or None)
 
 
-def _build_agent_llm_clients(config: dict[str, Any]) -> tuple[ChatOpenAI, Any]:
-    llm = _build_llm(config)
-    llm_tools = llm.bind_tools(_load_all_tools())
+def _build_agent_llm_clients(runtime: AgentRuntime) -> tuple[ChatOpenAI, Any]:
+    llm = _build_llm(runtime.config)
+    llm_tools = llm.bind_tools(_load_tools(runtime))
     return llm, llm_tools
 
 
@@ -352,22 +421,29 @@ def _set_memory_paths(workspace: Path) -> None:
     HISTORY_PATH = MEMORY_DIR / "HISTORY.md"
 
 
-def _configure_runtime(
-    workspace: Path,
-    config: dict[str, Any],
-    project_root: Path | None = None,
-) -> MemoryStore:
+def _publish_runtime(runtime: AgentRuntime) -> None:
+    """把最後建立的 agent 寫進模組的全域變數，給不經過 `Agent` 的呼叫用。"""
     global WORKSPACE, PROJECT_ROOT, SKILLS_LOADER, TOOLS_LOADER, _ACTIVE_CONFIG
-    WORKSPACE = workspace
-    if project_root is not None:
-        PROJECT_ROOT = project_root.expanduser().resolve()
-    _ACTIVE_CONFIG = config
-    _sync_tools_config()
-    configure_web(config)
-    _set_memory_paths(workspace)
-    SKILLS_LOADER = SkillsLoader(workspace)
-    TOOLS_LOADER = ToolsLoader(workspace)
-    return configure_memory_store(workspace)
+    WORKSPACE = runtime.workspace
+    PROJECT_ROOT = runtime.project_root
+    _ACTIVE_CONFIG = runtime.config
+    SKILLS_LOADER = runtime.skills_loader
+    TOOLS_LOADER = runtime.tools_loader
+    _set_memory_paths(runtime.workspace)
+    _rebuild_tool_registry(list(runtime.tools.values()))
+
+
+def _module_runtime() -> AgentRuntime:
+    """由模組的全域變數組成的狀態。"""
+    return AgentRuntime(
+        workspace=WORKSPACE,
+        project_root=PROJECT_ROOT,
+        config=_ACTIVE_CONFIG,
+        skills_loader=SKILLS_LOADER,
+        tools_loader=TOOLS_LOADER,
+        host_context=_RUNTIME_HOST_CONTEXT,
+        host_context_calls=_HOST_CONTEXT_CALLS,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -468,7 +544,11 @@ PROJECT_ROOT = Path.cwd().resolve()
 
 
 def get_exec_default_timeout() -> int:
-    exec_cfg = _ACTIVE_CONFIG.get("exec", {})
+    return _exec_default_timeout(_ACTIVE_CONFIG)
+
+
+def _exec_default_timeout(config: dict[str, Any]) -> int:
+    exec_cfg = config.get("exec", {})
     if isinstance(exec_cfg, dict):
         try:
             n = int(exec_cfg.get("default_timeout", 120))
@@ -509,7 +589,13 @@ def resolve_project_image_path(rel: str) -> Path:
 def _analyze_image_with_vision(
     path: str, question: str, data: bytes, media_type: str
 ) -> str:
-    llm = _build_llm(_ACTIVE_CONFIG)
+    return _analyze_image(_ACTIVE_CONFIG, question, data, media_type)
+
+
+def _analyze_image(
+    config: dict[str, Any], question: str, data: bytes, media_type: str
+) -> str:
+    llm = _build_llm(config)
     prompt = (question or "").strip() or "描述此截圖內容。"
     blocks: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
     blocks.append(
@@ -545,8 +631,12 @@ def _rebuild_tool_registry(all_tools: list[Any]) -> None:
     _TOOL_BY_NAME = {t.name: t for t in all_tools}
 
 
-def _load_portal_tools() -> tuple[list[Any], str | None]:
-    """依當下的專案根重讀 Portal 設定並載入工具。失敗時不中斷對話。"""
+# 套件把讀到的 Portal 設定放在共用變數；一次只讓一個 agent 讀取和連線。
+_PORTAL_LOCK = threading.Lock()
+
+
+def _load_portal_tools(project_root: Path) -> tuple[list[Any], str | None]:
+    """依專案根重讀 Portal 設定並載入工具。失敗時不中斷對話。"""
     from peas_agent_mcp import (
         ensure_mcp_config,
         get_vans_mcp_tools,
@@ -554,22 +644,46 @@ def _load_portal_tools() -> tuple[list[Any], str | None]:
     )
 
     try:
-        # 套件會記住第一次讀到的設定；每次載入都先清掉，改讀當下的專案根。
-        reset_mcp_config_for_tests()
-        ensure_mcp_config(project_root=PROJECT_ROOT)
-        return list(get_vans_mcp_tools()), None
+        with _PORTAL_LOCK:
+            # 套件會記住第一次讀到的設定；每次載入都先清掉，改讀這個專案根。
+            reset_mcp_config_for_tests()
+            ensure_mcp_config(project_root=project_root)
+            return list(get_vans_mcp_tools()), None
     except Exception as e:
         return [], f"Portal 工具載入失敗，已略過：{e}"
 
 
-def _load_all_tools() -> list[Any]:
-    result = _tools_loader().load_all()
+def _load_builtin_tools(runtime: AgentRuntime) -> BuiltinTools:
+    config = runtime.config
+    return build_builtin_tools(
+        config=config,
+        settings=ToolSettings(
+            project_root=runtime.project_root,
+            workspace=runtime.workspace,
+            package_dir=PACKAGE_DIR,
+            exec_default_timeout=_exec_default_timeout(config),
+        ),
+        names=runtime.builtin_names,
+        vision_analyzer=lambda _path, question, data, media_type: _analyze_image(
+            config, question, data, media_type
+        ),
+        from_host=runtime.from_host,
+    )
+
+
+def _load_tools(runtime: AgentRuntime) -> list[Any]:
+    """載入這個 agent 的全部工具，並記在 `runtime`。"""
+    result = _tools_loader(runtime).load_all()
     warnings = list(result.warnings)
-    portal_tools, portal_warning = _load_portal_tools()
-    if portal_warning:
-        warnings.append(portal_warning)
+    # Portal 設定用環境變數的金鑰，所以不給由宿主交付設定的 agent。
+    portal_tools: list[Any] = []
+    if not runtime.from_host:
+        portal_tools, portal_warning = _load_portal_tools(runtime.project_root)
+        if portal_warning:
+            warnings.append(portal_warning)
+    runtime.builtin = _load_builtin_tools(runtime)
     merged = merge_tools(
-        _get_builtin_tools(),
+        runtime.builtin.tools,
         portal_tools,
         warnings=warnings,
         skipped_label="portal tool",
@@ -584,17 +698,33 @@ def _load_all_tools() -> list[Any]:
     )
     for warning in warnings:
         print(f"（tools: {warning}）")
+    runtime.tools = {t.name: t for t in merged}
+    return merged
+
+
+def _load_all_tools() -> list[Any]:
+    merged = _load_tools(_module_runtime())
     _rebuild_tool_registry(merged)
     return merged
 
 
 def _run_bound_tool(name: str, args: dict[str, Any]) -> str:
-    tool_obj = _TOOL_BY_NAME.get(name)
+    return _run_tool(_TOOL_BY_NAME, None, name, args)
+
+
+def _run_tool(
+    tools: dict[str, Any],
+    builtin: BuiltinTools | None,
+    name: str,
+    args: dict[str, Any],
+) -> str:
+    tool_obj = tools.get(name)
     if tool_obj is None:
         return f"Error: unknown tool {name!r}"
     try:
-        out = tool_obj.invoke(dict(args or {}))
-        return str(out)
+        if builtin is not None and tool_obj in builtin:
+            return builtin.invoke(tool_obj, dict(args or {}))
+        return str(tool_obj.invoke(dict(args or {})))
     except Exception as e:
         return f"Error running tool {name}: {e}"
 
@@ -803,14 +933,18 @@ def load_user_row_to_history_human(row: dict[str, Any]) -> HumanMessage:
 
 
 def build_human_message_for_current_turn(
-    text: str, image_rel: str | None
+    text: str, image_rel: str | None, project_root: Path | None = None
 ) -> HumanMessage:
     """WG-21：僅本輪送模可組多模態；此時才 open(rb)。"""
     if not image_rel:
         return HumanMessage(content=text)
 
     try:
-        full = resolve_project_image_path(image_rel)
+        full = (
+            resolve_project_image_path(image_rel)
+            if project_root is None
+            else resolve_under(project_root, image_rel)
+        )
     except PermissionError as e:
         print(f"[warn] rejected image path: {e}")
         return HumanMessage(content=text)
@@ -886,7 +1020,11 @@ def _keep_image_only_on_current_human(messages: list[BaseMessage]) -> list[BaseM
 
 
 def get_token_budget() -> int:
-    raw = _ACTIVE_CONFIG.get("token_budget", 100000)
+    return _token_budget(_ACTIVE_CONFIG)
+
+
+def _token_budget(config: dict[str, Any]) -> int:
+    raw = config.get("token_budget", 100000)
     try:
         n = int(raw)
         return n if n > 0 else 100000
@@ -1021,12 +1159,15 @@ def run_react_turn(
     on_token: Callable[[str], None] | None = None,
     on_reasoning: Callable[[str], None] | None = None,
     on_stream_reset: Callable[[], None] | None = None,
+    *,
+    tool_runner: Callable[[str, dict[str, Any]], str] | None = None,
 ) -> tuple[str, list[BaseMessage]]:
     """單輪 ReAct：stream → tool_calls → ToolMessage 迴圈，直到純文字回覆。
 
     WG-17：`past` 為裁切後送模切片；完整 `history` 由 `main()` 另行累積。
     WG-18＋WG-21：每段 stream 前以 `messages_for_model` 修復 transcript 並剝歷史圖。
     WG-21：`human_message` 可為本輪多模態；`history_human` 為寫入 history 之占位版。
+    `tool_runner` 執行一個工具；省略時用模組最後載入的工具。
     """
     messages: list[BaseMessage] = [
         SystemMessage(content=system_text),
@@ -1034,6 +1175,7 @@ def run_react_turn(
         human_message,
     ]
     idx_turn_start = 1 + len(past)
+    run_tool = tool_runner or _run_bound_tool
 
     while True:
         messages = messages_for_model(messages)
@@ -1052,7 +1194,7 @@ def run_react_turn(
             for tc in response.tool_calls:
                 name = str(tc["name"])
                 raw_args = dict(tc.get("args") or {})
-                result = _run_bound_tool(name, raw_args)
+                result = run_tool(name, raw_args)
                 print(f"\n[工具 {name}]\n{result}\n", flush=True)
                 messages.append(
                     ToolMessage(
@@ -1298,30 +1440,39 @@ TOOLS_LOADER: ToolsLoader | None = None
 _RUNTIME_NOT_CONFIGURED = "Agent runtime not configured; call Agent.create() first."
 
 
-def _skills_loader() -> SkillsLoader:
-    if SKILLS_LOADER is None:
+def _skills_loader(runtime: AgentRuntime) -> SkillsLoader:
+    if runtime.skills_loader is None:
         raise RuntimeError(_RUNTIME_NOT_CONFIGURED)
-    return SKILLS_LOADER
+    return runtime.skills_loader
 
 
-def _tools_loader() -> ToolsLoader:
-    if TOOLS_LOADER is None:
+def _tools_loader(runtime: AgentRuntime) -> ToolsLoader:
+    if runtime.tools_loader is None:
         raise RuntimeError(_RUNTIME_NOT_CONFIGURED)
-    return TOOLS_LOADER
+    return runtime.tools_loader
 
 
-def build_system_prompt(store: MemoryStore | None = None) -> str:
-    """WG-12～20 送模 system 唯一入口（identity + bootstrap + tool_contract + memory + Skills）。"""
-    parts: list[str] = [_get_identity(WORKSPACE, PROJECT_ROOT)]
+def build_system_prompt(
+    store: MemoryStore | None = None,
+    runtime: AgentRuntime | None = None,
+) -> str:
+    """WG-12～20 送模 system 唯一入口（identity + bootstrap + tool_contract + memory + Skills）。
 
-    bootstrap = _load_bootstrap_files(WORKSPACE)
+    `runtime` 省略時用模組的全域變數。
+    """
+    if runtime is None:
+        runtime = _module_runtime()
+    parts: list[str] = [_get_identity(runtime.workspace, runtime.project_root)]
+
+    bootstrap = _load_bootstrap_files(runtime.workspace)
     if bootstrap:
         parts.append(bootstrap)
 
-    if _RUNTIME_HOST_CONTEXT:
-        parts.append(f"# Host Environment\n\n{_RUNTIME_HOST_CONTEXT}")
+    host_context = runtime.current_host_context()
+    if host_context:
+        parts.append(f"# Host Environment\n\n{host_context}")
 
-    project_instructions = _load_project_instructions(PROJECT_ROOT)
+    project_instructions = _load_project_instructions(runtime.project_root)
     if project_instructions:
         parts.append(project_instructions)
 
@@ -1334,11 +1485,11 @@ def build_system_prompt(store: MemoryStore | None = None) -> str:
     memory_store = store
     if memory_store is None:
         try:
-            memory_store = get_memory_store(WORKSPACE)
+            memory_store = get_memory_store(runtime.workspace)
         except RuntimeError:
             memory_store = None
     if memory_store is not None:
-        dream_cfg = _ACTIVE_CONFIG.get("dream", {})
+        dream_cfg = runtime.config.get("dream", {})
         if not isinstance(dream_cfg, dict):
             dream_cfg = {}
         max_recent = int(dream_cfg.get("recent_history_max", 50))
@@ -1354,7 +1505,7 @@ def build_system_prompt(store: MemoryStore | None = None) -> str:
                 ]
                 parts.append("# Recent History\n\n" + "\n".join(lines))
 
-    entries = _skills_loader().list_skills()
+    entries = _skills_loader(runtime).list_skills()
     active = [e for e in entries if e.always]
     if active:
         body = "\n\n---\n\n".join(
@@ -1371,7 +1522,7 @@ def build_system_prompt(store: MemoryStore | None = None) -> str:
         )
         parts.append("# Skills\n\n" + intro + summary)
 
-    tool_entries = _tools_loader().list_entries()
+    tool_entries = _tools_loader(runtime).list_entries()
     tools_summary = build_tools_summary(tool_entries)
     if tools_summary:
         tool_intro = (
@@ -1396,16 +1547,19 @@ def ensure_budget_before_react(
     store: MemoryStore,
     *,
     session_key: str = "session.jsonl",
+    runtime: AgentRuntime | None = None,
 ) -> int:
     """WG-19：ReAct 前外層迴圈 — Phase A 規劃 final_idx，Phase B 整包整併 + 推游標。
 
-    僅在 cost <= get_token_budget() // 2 時 return；呼叫端可直接進入 ReAct，無需再驗證。
+    僅在 cost <= token_budget // 2 時 return；呼叫端可直接進入 ReAct，無需再驗證。
     """
-    target = get_token_budget() // 2
+    if runtime is None:
+        runtime = _module_runtime()
+    target = _token_budget(runtime.config) // 2
 
     while True:
         # Phase A — 規劃（不呼叫 consolidation LLM）
-        system_text = build_system_prompt(store)
+        system_text = build_system_prompt(store, runtime)
         past0 = history[last_consolidated:]
         cost = len(system_text) + message_cost([*past0, human_message])
         if cost <= target:
@@ -1459,7 +1613,7 @@ class Agent:
         *,
         workspace: Path,
         project_root: Path,
-        config_path: Path,
+        config_path: Path | None,
         config: dict[str, Any],
         session_path: str,
         history: list[BaseMessage],
@@ -1468,6 +1622,7 @@ class Agent:
         llm: ChatOpenAI,
         llm_tools: Any,
         store: MemoryStore,
+        runtime: AgentRuntime | None = None,
     ) -> None:
         self.workspace = workspace
         self.project_root = project_root
@@ -1480,6 +1635,7 @@ class Agent:
         self.llm = llm
         self.llm_tools = llm_tools
         self.store = store
+        self.runtime = runtime if runtime is not None else _module_runtime()
 
     @classmethod
     def create(
@@ -1490,19 +1646,44 @@ class Agent:
         session_name: str | None = None,
         host_context: str | None = None,
         config_path: str | Path | None = None,
+        config: Mapping[str, Any] | None = None,
+        builtin_tools: Sequence[str] | None = None,
     ) -> Agent:
-        if config_path is not None:
+        """建立一個 agent；它的設定、工具和技能不和其他 agent 共用。
+
+        config：宿主直接交付的設定，格式和 config.json 相同，沒寫的項目用預設值。這時不讀也不寫
+            設定檔，`llm.api_key` 和 workspace 一定要給，也不載入 Portal 工具。
+        builtin_tools：可以用的內建工具。省略是預設的全部工具，空的名單是沒有內建工具。
+        """
+        if config is not None and config_path is not None:
+            raise ValueError("config 和 config_path 只能給一個。")
+        from_host = config is not None
+        resolved_config_path: Path | None = None
+        if config is not None:
+            loaded_config = _host_config(config)
+            chosen_workspace = _host_workspace(workspace, loaded_config)
+        elif config_path is not None:
             resolved_config_path = Path(config_path).expanduser().resolve()
-            config = _load_config_at(resolved_config_path)
+            loaded_config = _load_config_at(resolved_config_path)
+            chosen_workspace = _resolve_workspace(workspace, loaded_config)
         else:
             resolved_config_path = _get_config_path()
-            config = _ensure_config()
-        resolved_workspace = init_workspace(
-            _resolve_workspace(workspace, config)
-        )
+            loaded_config = _ensure_config()
+            chosen_workspace = _resolve_workspace(workspace, loaded_config)
+        resolved_workspace = init_workspace(chosen_workspace)
         resolved_project_root = _resolve_project_root(project_root)
-        set_host_context(host_context)
-        store = _configure_runtime(resolved_workspace, config, resolved_project_root)
+        runtime = AgentRuntime(
+            workspace=resolved_workspace,
+            project_root=resolved_project_root,
+            config=loaded_config,
+            skills_loader=SkillsLoader(resolved_workspace),
+            tools_loader=ToolsLoader(resolved_workspace),
+            host_context=(host_context or "").strip(),
+            host_context_calls=_HOST_CONTEXT_CALLS,
+            from_host=from_host,
+            builtin_names=None if builtin_tools is None else tuple(builtin_tools),
+        )
+        store = configure_memory_store(resolved_workspace, activate=not from_host)
 
         session_file = _resolve_session_path(resolved_workspace, session_name)
         session_str = str(session_file)
@@ -1512,12 +1693,16 @@ class Agent:
             if session_meta
             else 0
         )
-        llm, llm_tools = _build_agent_llm_clients(config)
+        llm, llm_tools = _build_agent_llm_clients(runtime)
+        if not from_host:
+            global _RUNTIME_HOST_CONTEXT
+            _RUNTIME_HOST_CONTEXT = runtime.host_context
+            _publish_runtime(runtime)
         agent = cls(
             workspace=resolved_workspace,
             project_root=resolved_project_root,
             config_path=resolved_config_path,
-            config=config,
+            config=loaded_config,
             session_path=session_str,
             history=history,
             session_meta=session_meta,
@@ -1525,18 +1710,28 @@ class Agent:
             llm=llm,
             llm_tools=llm_tools,
             store=store,
+            runtime=runtime,
         )
         from peas_agent.dream_scheduler import ensure_dream_scheduler
 
-        ensure_dream_scheduler(resolved_workspace, config)
+        ensure_dream_scheduler(resolved_workspace, loaded_config)
         return agent
 
     def reload_llm_config(self) -> None:
-        """重讀 self.config_path 並重建 llm / llm_tools；保留 history 與 session 狀態。"""
-        config = _load_config_at(self.config_path)
-        _configure_runtime(self.workspace, config, self.project_root)
-        self.config = config
-        self.llm, self.llm_tools = _build_agent_llm_clients(config)
+        """重讀 self.config_path 並重建 llm / llm_tools；保留 history 與 session 狀態。
+
+        設定由宿主交付的 agent 沒有設定檔可以重讀；宿主要用新的設定再建立一個 agent。
+        """
+        if self.config_path is None:
+            raise RuntimeError("這個 agent 的設定由宿主交付；請用新的設定再建立一個 agent。")
+        runtime = self.runtime.with_config(_load_config_at(self.config_path))
+        self.llm, self.llm_tools = _build_agent_llm_clients(runtime)
+        self.runtime = runtime
+        self.config = runtime.config
+        _publish_runtime(runtime)
+
+    def _run_tool(self, name: str, args: dict[str, Any]) -> str:
+        return _run_tool(self.runtime.tools, self.runtime.builtin, name, args)
 
     def chat(
         self,
@@ -1551,12 +1746,14 @@ class Agent:
         media_type: str | None = None
         if image_rel:
             try:
-                media_type = guess_media_type(resolve_project_image_path(image_rel))
+                media_type = guess_media_type(resolve_under(self.runtime.project_root, image_rel))
             except PermissionError:
                 media_type = None
 
         history_human = history_human_placeholder(user_text, image_rel, media_type)
-        human_for_send = build_human_message_for_current_turn(user_text, image_rel)
+        human_for_send = build_human_message_for_current_turn(
+            user_text, image_rel, self.runtime.project_root
+        )
 
         from peas_agent.chat_activity import chat_activity
 
@@ -1572,6 +1769,7 @@ class Agent:
                 history_human,
                 self.store,
                 session_key=session_key,
+                runtime=self.runtime,
             )
             if self.last_consolidated != prev_consolidated:
                 if self.session_meta is None:
@@ -1583,7 +1781,7 @@ class Agent:
                     self.last_consolidated,
                 )
 
-            system_text = build_system_prompt(self.store)
+            system_text = build_system_prompt(self.store, self.runtime)
             past = self.history[self.last_consolidated:]
 
             final_text, turn_messages = run_react_turn(
@@ -1595,6 +1793,7 @@ class Agent:
                 on_token=on_token,
                 on_reasoning=on_reasoning,
                 on_stream_reset=on_stream_reset,
+                tool_runner=self._run_tool,
             )
 
             self.history.extend(turn_messages)

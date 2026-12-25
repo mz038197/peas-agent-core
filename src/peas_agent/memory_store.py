@@ -20,6 +20,7 @@ _LEGACY_RAW_MESSAGE_RE = re.compile(
 
 _MEMORY_STORES: dict[str, MemoryStore] = {}
 _ACTIVE_STORE_KEY: str | None = None
+_MEMORY_STORES_LOCK = threading.Lock()
 
 
 def _workspace_key(workspace: Path | str) -> str:
@@ -41,15 +42,18 @@ def get_memory_store(workspace: Path | str | None = None) -> MemoryStore:
     return _MEMORY_STORES[_ACTIVE_STORE_KEY]
 
 
-def configure_memory_store(workspace: Path) -> MemoryStore:
+def configure_memory_store(workspace: Path, *, activate: bool = True) -> MemoryStore:
+    """Return the store of `workspace`; `activate` makes it the default of get_memory_store()."""
     global _ACTIVE_STORE_KEY
     key = _workspace_key(workspace)
-    store = _MEMORY_STORES.get(key)
-    if store is None:
-        store = MemoryStore(workspace)
-        store.git.init()
-        _MEMORY_STORES[key] = store
-    _ACTIVE_STORE_KEY = key
+    with _MEMORY_STORES_LOCK:
+        store = _MEMORY_STORES.get(key)
+        if store is None:
+            store = MemoryStore(workspace)
+            store.git.init()
+            _MEMORY_STORES[key] = store
+        if activate:
+            _ACTIVE_STORE_KEY = key
     return store
 
 
