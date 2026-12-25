@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import threading
 from collections.abc import Callable, Iterator
@@ -10,11 +11,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from langchain_core.tools import tool
 
 from fake_model import FakeModel, ModelRequest, ToolCall, fake_model
-from peas_agent import Agent, set_host_context
+from peas_agent import Agent, StopSignal, set_host_context
 
 WAIT = 20
 
@@ -482,6 +484,234 @@ def test_builtin_tools_do_not_take_a_key_from_the_environment(
 
     create({"image": {"apiKey": "k"}, "web": {"search": {"provider": "tavily", "apiKey": "k"}}}).chat("hi")
     assert {"generate_image", "web_search"} <= model.requests[-1].tool_names
+
+
+# --- 環境變數 ---------------------------------------------------------------
+
+
+MODEL_ENVIRONMENT = {
+    "OPENAI_CUSTOM_HEADERS": "Authorization: Bearer env-key\nX-From-Env: yes",
+    "OPENAI_ORG_ID": "env-org",
+    "OPENAI_ORGANIZATION": "env-org",
+    "OPENAI_PROJECT_ID": "env-project",
+    "OPENAI_ADMIN_KEY": "env-key",
+    "OPENAI_BASE_URL": "http://127.0.0.1:1/v1",
+    "OPENAI_API_BASE": "http://127.0.0.1:1/v1",
+}
+
+
+@pytest.mark.parametrize("responses_api", [False, True], ids=["chat", "responses"])
+@pytest.mark.parametrize("with_stop", [False, True], ids=["no-stop", "stop"])
+def test_the_model_call_of_a_host_agent_takes_nothing_from_the_environment(
+    model: FakeModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    with_stop: bool,
+    responses_api: bool,
+) -> None:
+    for name, value in MODEL_ENVIRONMENT.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("OPENAI_PROXY", "http://127.0.0.1:1")
+    config = host_config(model)
+    config["llm"]["use_responses_api"] = responses_api
+    agent = Agent.create(config=config, workspace=tmp_path / "ws")
+
+    assert agent.chat("hi", stop=StopSignal() if with_stop else None) == "ok"
+
+    [request] = model.requests
+    assert request.key == "host-key"
+    assert "env-" not in json.dumps(request.headers)
+    assert not {"x-from-env", "openai-organization", "openai-project"} & request.headers.keys()
+
+
+@pytest.mark.parametrize("with_stop", [False, True], ids=["no-stop", "stop"])
+def test_the_model_call_of_a_file_agent_still_uses_the_environment(
+    model: FakeModel, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_stop: bool
+) -> None:
+    for name, value in MODEL_ENVIRONMENT.items():
+        monkeypatch.setenv(name, value)
+    path = write_config(tmp_path / "c.json", host_config(model, "file"))
+    agent = Agent.create(config_path=path, workspace=tmp_path / "ws")
+
+    agent.chat("hi", stop=StopSignal() if with_stop else None)
+
+    headers = model.requests[0].headers
+    assert headers["x-from-env"] == "yes"
+    assert headers["openai-organization"] == "env-org"
+    assert headers["openai-project"] == "env-project"
+
+
+def test_read_image_of_a_host_agent_takes_nothing_from_the_environment(
+    model: FakeModel, project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name, value in MODEL_ENVIRONMENT.items():
+        monkeypatch.setenv(name, value)
+    (project / "shot.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    agent = Agent.create(
+        config=host_config(model),
+        workspace=tmp_path / "ws",
+        project_root=project,
+        builtin_tools=["read_image"],
+    )
+    model.script([ToolCall("read_image", {"path": "shot.png"})], "a cat", "done")
+
+    assert agent.chat("look") == "done"
+
+    assert len(model.requests) == 3
+    assert "env-" not in json.dumps([r.headers for r in model.requests])
+
+
+def test_dream_of_a_host_agent_takes_nothing_from_the_environment(
+    model: FakeModel, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name, value in MODEL_ENVIRONMENT.items():
+        monkeypatch.setenv(name, value)
+    memory = tmp_path / "ws" / "memory"
+    memory.mkdir(parents=True)
+    (memory / "history.jsonl").write_text(
+        '{"cursor": 1, "timestamp": "t", "content": "old"}\n', encoding="utf-8"
+    )
+    agent = Agent.create(config=host_config(model), workspace=tmp_path / "ws")
+    called = threading.Event()
+
+    def respond(_request: ModelRequest) -> str:
+        called.set()
+        return "ok"
+
+    model.responder = respond
+    assert agent.dream()
+    assert called.wait(WAIT)
+    for thread in threading.enumerate():
+        if thread.name.startswith("dream-"):
+            thread.join(WAIT)
+    assert "env-" not in json.dumps(model.requests[0].headers)
+
+
+@pytest.mark.parametrize("variable", ["VCR_BASE_URL", "OPENAI_BASE_URL"])
+def test_generate_image_uses_the_address_and_model_of_the_host(
+    model: FakeModel,
+    project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    variable: str,
+) -> None:
+    """環境變數的位址只給從設定檔建立的 agent 用；宿主的金鑰不會送到那裡。"""
+    with fake_model() as other:
+        monkeypatch.setenv(variable, other.base_url)
+        monkeypatch.setenv("VCR_IMAGE_MODEL", "env-model")
+        monkeypatch.setenv("VCR_API_KEY", "env-key")
+        config = host_config(model, tools={"image": {"apiKey": "k", "baseUrl": model.base_url}})
+        for number, source in enumerate(
+            ({"config": config}, {"config_path": write_config(tmp_path / "c.json", config)})
+        ):
+            agent = Agent.create(
+                workspace=tmp_path / f"ws-{number}",
+                project_root=project,
+                builtin_tools=["generate_image"],
+                **source,
+            )
+            image = ToolCall("generate_image", {"prompt": "cat", "output_path": "cat.png"})
+            model.script([image], "done")
+            agent.chat("draw")
+
+        [by_host] = [r for r in model.requests if r.path.endswith("/images")]
+        [by_file] = [r for r in other.requests if r.path.endswith("/images")]
+    assert by_host.key == "k"
+    assert by_host.model != "env-model"
+    assert (by_file.key, by_file.model) == ("env-key", "env-model")
+    assert (project / "cat.png").read_bytes() == b"image"
+
+
+def test_web_fetch_uses_the_environment_key_only_for_a_file_agent(
+    model: FakeModel, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """兩個 agent 同時讀網頁；宿主沒有交付的金鑰不會送出去。"""
+    monkeypatch.setenv("JINA_API_KEY", "env-key")
+    both_are_fetching = threading.Barrier(2)
+    sent: dict[str, str | None] = {}
+
+    def get(_client: httpx.Client, url: str, headers: dict[str, str]) -> httpx.Response:
+        both_are_fetching.wait(WAIT)
+        sent[url.rsplit("/", 1)[-1]] = headers.get("Authorization")
+        page = {"data": {"content": "page"}}
+        return httpx.Response(200, json=page, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx.Client, "get", get)
+    path = write_config(tmp_path / "c.json", host_config(model, "file"))
+    sources: dict[str, dict[str, Any]] = {
+        "host": {"config": host_config(model, "host")},
+        "file": {"config_path": path},
+    }
+    agents = [
+        Agent.create(workspace=tmp_path / key, builtin_tools=["web_fetch"], **source)
+        for key, source in sources.items()
+    ]
+    model.responder = lambda r: (
+        "done" if r.tool_results
+        else [ToolCall("web_fetch", {"url": f"http://93.184.215.14/{r.key}"})]
+    )
+
+    together(*(lambda a=a: a.chat("read") for a in agents))
+
+    assert sent == {"host": None, "file": "Bearer env-key"}
+
+
+# --- system prompt ----------------------------------------------------------
+
+
+ALL_BUILTIN = {
+    "read_file", "write_file", "edit_file", "list_dir", "exec",
+    "read_image", "generate_image", "web_search", "web_fetch",
+}  # fmt: skip
+# 從設定檔建立的 agent 的 prompt 說到、但任何 agent 都沒有的工具。
+NO_SUCH_TOOLS = {
+    "apply_patch", "find_files", "write_stdin", "list_exec_sessions", "run_cli_app",
+    "message", "cron",
+}  # fmt: skip
+
+
+def named_in(text: str, names: set[str]) -> set[str]:
+    return {name for name in names if re.search(rf"`{name}\b", text)}
+
+
+@pytest.mark.parametrize("memory_on", [True, False], ids=["memory", "no-memory"])
+@pytest.mark.parametrize(
+    "allowed",
+    [[], *([name] for name in sorted(ALL_BUILTIN)), ["read_file", "edit_file"], sorted(ALL_BUILTIN)],
+    ids=lambda names: "+".join(names) if len(names) < 3 else "all",
+)
+def test_the_prompt_of_a_host_agent_names_only_the_tools_that_it_has(
+    model: FakeModel, project: Path, tmp_path: Path, allowed: list[str], memory_on: bool
+) -> None:
+    skill = tmp_path / "ws" / "skills" / "greet"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\ndescription: d\n---\nSay moo.", encoding="utf-8")
+    Agent.create(
+        config=host_config(model, tools={"image": {"apiKey": "k"}}),
+        workspace=tmp_path / "ws",
+        project_root=project,
+        builtin_tools=allowed,
+        long_term_memory=memory_on,
+    ).chat("hi")
+
+    system = model.requests[0].system
+    assert named_in(system, ALL_BUILTIN | NO_SUCH_TOOLS) == set(allowed)
+    assert ("# Tool Usage Notes" in system) is bool(allowed)
+    assert bool(re.search(r"\bshell\b", system)) is ("exec" in allowed)
+    assert "greet" in system
+
+
+def test_an_agents_md_that_the_host_wrote_stays_in_the_prompt(
+    model: FakeModel, tmp_path: Path
+) -> None:
+    """只有套件附的 AGENTS.md 不給宿主的 agent，因為它說到 agent 沒有的工具。"""
+    workspace = tmp_path / "ws"
+    Agent.create(config=host_config(model), workspace=workspace).chat("hi")
+    assert "## AGENTS.md" not in model.requests[-1].system
+
+    (workspace / "AGENTS.md").write_text("Say moo.", encoding="utf-8")
+    Agent.create(config=host_config(model), workspace=workspace).chat("hi")
+    assert "## AGENTS.md\n\nSay moo." in model.requests[-1].system
 
 
 # --- 沒有打開時不變 ---------------------------------------------------------

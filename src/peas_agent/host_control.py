@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import copy
 import queue
 import ssl
 import threading
@@ -16,6 +17,7 @@ from typing import Any, Literal
 import httpx
 from langchain_core.messages import BaseMessage
 from langchain_core.runnables import RunnableBinding
+from langchain_openai import ChatOpenAI
 from openai import DefaultAsyncHttpxClient
 
 EndReason = Literal["done", "stopped", "round_limit"]
@@ -82,11 +84,31 @@ def _ssl_context() -> ssl.SSLContext:
     return httpx.create_ssl_context()
 
 
+# OpenAI client 建立時，沒有給的這些值會從環境變數拿（openai 2.41.0）。
+_FROM_ENVIRONMENT: dict[str, Any] = {
+    "_custom_headers": {},
+    "organization": None,
+    "project": None,
+    "admin_api_key": None,
+    "webhook_secret": None,
+}
+
+
+def forget_environment(model: ChatOpenAI) -> None:
+    """清掉 client 從環境變數拿的值，讓它只用宿主交付的。"""
+    for client in (model.root_client, model.root_async_client):
+        for name, empty in _FROM_ENVIRONMENT.items():
+            setattr(client, name, copy.copy(empty))
+
+
 def _with_http_client(model: Any, http_client: httpx.AsyncClient) -> Any:
     """同一個模型，改用這次呼叫自己的連線。"""
     if isinstance(model, RunnableBinding):
         return model.model_copy(update={"bound": _with_http_client(model.bound, http_client)})
     client = model.root_async_client.with_options(http_client=http_client)
+    # with_options 會再讀一次環境變數；用原本的值。
+    for name in _FROM_ENVIRONMENT:
+        setattr(client, name, getattr(model.root_async_client, name))
     return model.model_copy(
         update={
             "root_async_client": client,

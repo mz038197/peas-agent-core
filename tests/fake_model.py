@@ -10,6 +10,9 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+# 生圖（`/images`）的回答；不經過 `responder`。
+IMAGE_BASE64 = "aW1hZ2U="
+
 
 @dataclass
 class ToolCall:
@@ -32,6 +35,9 @@ class ModelRequest:
 
     key: str
     body: dict[str, Any]
+    # 名稱是小寫。
+    headers: dict[str, str] = field(default_factory=dict)
+    path: str = ""
 
     @property
     def model(self) -> str:
@@ -189,8 +195,12 @@ def fake_model() -> Iterator[FakeModel]:
         def do_POST(self) -> None:
             raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             key = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
-            request = ModelRequest(key=key, body=json.loads(raw))
+            headers = {name.lower(): value for name, value in self.headers.items()}
+            request = ModelRequest(key, json.loads(raw), headers, self.path)
             model.requests.append(request)
+            if self.path.endswith("/images"):
+                self.send_payload(json.dumps({"data": [{"b64_json": IMAGE_BASE64}]}).encode())
+                return
             reply = model.responder(request)
             if self.path.endswith("/responses") or isinstance(reply, Hang):
                 self.send_stream(request, reply)
@@ -214,6 +224,9 @@ def fake_model() -> Iterator[FakeModel]:
                 }
                 payload = json.dumps(completion).encode()
                 content_type = "application/json"
+            self.send_payload(payload, content_type)
+
+        def send_payload(self, payload: bytes, content_type: str = "application/json") -> None:
             self.send_response(200)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(payload)))

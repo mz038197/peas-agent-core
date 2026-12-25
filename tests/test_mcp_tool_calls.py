@@ -237,6 +237,7 @@ def test_a_host_mcp_tool_answers_the_model(
 
     assert run_here_or_in_a_loop(in_loop, work) == "42"
     assert "double" in model.requests[0].tool_names
+    assert "# Tool Usage Notes" in model.requests[0].system
     assert model.requests[-1].tool_results == ["21 * 2 = 42", "a cat\n[image: image/png]"]
 
 

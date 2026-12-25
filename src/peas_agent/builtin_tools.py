@@ -6,11 +6,14 @@
 
 from __future__ import annotations
 
+import os
 import threading
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from peas_agent_tools import (
@@ -52,6 +55,32 @@ _SHARED_VARIABLES = (
     (_tools_config_module, "_CONFIG_APPLIED"),
     (_tools_config_module, "_EXPLICIT_CONFIGURE"),
 )
+
+
+# True：正在執行宿主的 agent 的工具，所以套件看不到環境變數。
+_environment_hidden: ContextVar[bool] = ContextVar("environment_hidden", default=False)
+
+
+class _ToolEnvironment(Mapping[str, str]):
+    """網頁和生圖工具看到的環境變數。`os.environ` 本身不變，所以別的 agent 不受影響。"""
+
+    @staticmethod
+    def _visible() -> Mapping[str, str]:
+        return {} if _environment_hidden.get() else os.environ
+
+    def __getitem__(self, name: str) -> str:
+        return self._visible()[name]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._visible())
+
+    def __len__(self) -> int:
+        return len(self._visible())
+
+
+# 這兩個模組只用 os 讀環境變數裡的金鑰、位址和模型；套件沒有別的方法可以關掉它。
+for _module in (_web_module, _image_module):
+    _module.os = SimpleNamespace(environ=_ToolEnvironment())
 
 
 def _save_shared() -> list[Any]:
@@ -118,8 +147,11 @@ _shared = _SharedSettings()
 class BuiltinTools:
     """一個 agent 的內建工具，以及它們執行時要用的設定。"""
 
-    def __init__(self, tools: list[Any], settings: ToolSettings, web: Any, image: Any) -> None:
+    def __init__(
+        self, tools: list[Any], settings: ToolSettings, web: Any, image: Any, *, from_host: bool
+    ) -> None:
         self.tools = tools
+        self._from_host = from_host
         self._settings = settings
         self._values = {
             **{name: getattr(settings, name) for name in _PATH_SETTINGS},
@@ -134,8 +166,12 @@ class BuiltinTools:
         """用這個 agent 的設定執行 `tool`。"""
         args, relabel = self._pin_arguments(tool.name, args)
         used = _SETTINGS_USED.get(tool.name, _ALL_SETTINGS)
-        with _shared.use({name: self._values[name] for name in used}):
-            return relabel(str(tool.invoke(args)))
+        token = _environment_hidden.set(self._from_host)
+        try:
+            with _shared.use({name: self._values[name] for name in used}):
+                return relabel(str(tool.invoke(args)))
+        finally:
+            _environment_hidden.reset(token)
 
     def _pin_arguments(
         self, name: str, args: dict[str, Any]
@@ -198,7 +234,11 @@ def build_builtin_tools(
             if from_host:
                 tools = _check_host_keys(tools, listed=include is not None)
             built = BuiltinTools(
-                tools, get_settings(), _web_module._WEB_SETTINGS, _image_module._IMAGE_SETTINGS
+                tools,
+                get_settings(),
+                _web_module._WEB_SETTINGS,
+                _image_module._IMAGE_SETTINGS,
+                from_host=from_host,
             )
             done = True
             return built

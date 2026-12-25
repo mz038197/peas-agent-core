@@ -25,9 +25,11 @@ Project root: {{ project_root }}
 - Relative file paths resolve against the project root.
 - Prefer project-relative paths for normal project files, such as `src/app.py` or `studio_shell/data/home.json`.
 - Use absolute paths when referring to files outside the project root or when a host/debug context needs an unambiguous location.
+{% if not from_host or 'exec' in tools %}
 - Default shell commands run in the project root unless `cwd` is provided.
 
 {{ platform_policy }}
+{% endif %}
 
 ## Format Hint
 Output is rendered in a terminal. Keep replies readable in plain text.

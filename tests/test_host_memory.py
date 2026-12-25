@@ -293,6 +293,58 @@ def test_a_turn_larger_than_the_budget_is_summarized_in_parts(
     assert len(sent_text(model.requests[-1])) < BUDGET / 2
 
 
+@pytest.mark.parametrize("room", [2000, 5], ids=["part-of-the-summary", "no-room"])
+def test_a_long_message_after_a_summary_shortens_the_summary_for_that_message(
+    model: FakeModel, tmp_path: Path, room: int
+) -> None:
+    """`room` 是預算扣掉 prompt 和這則訊息後，還可以放摘要的字數。"""
+    summary = "開頭" + "摘" * 5000 + "結尾"
+    model.responder = lambda r: summary if is_summary_call(r) else "ok"
+    agent = make_agent(model, tmp_path)
+    chat_until_summary(agent, model)
+    prompt = model.requests[0].system
+    assert summary in model.requests[-1].system
+
+    long_message = "長" * (BUDGET // 2 - len(prompt) - room)
+    assert agent.chat(long_message) == "ok"
+    messages = model.requests[-1].body["messages"]
+    assert messages[-1]["content"] == long_message
+    assert sum(len(m["content"]) for m in messages) <= BUDGET // 2
+    assert "結尾" not in messages[0]["content"]
+    assert ("開頭摘" in messages[0]["content"]) is (room == 2000)
+    if room == 5:
+        assert messages[0]["content"] == prompt
+
+    # 對話檔裡的摘要是完整的；重新打開後，下一則短的訊息用它做新的摘要。
+    reopened = make_agent(model, tmp_path)
+    assert reopened.runtime.session_summary.text == summary
+    for later in (agent, reopened):
+        del model.requests[:]
+        later.chat("短的問題")
+        summary_call, last = model.requests
+        assert summary in sent_text(summary_call)
+        assert summary in last.system
+
+
+def test_a_message_that_is_too_long_alone_is_an_error_without_a_model_call(
+    model: FakeModel, tmp_path: Path
+) -> None:
+    model.responder = answer_with_summary
+    agent = make_agent(model, tmp_path)
+    chat_until_summary(agent, model)
+    prompt = model.requests[0].system
+    before = list(agent.history)
+    del model.requests[:]
+
+    with pytest.raises(RuntimeError, match="超過預算"):
+        agent.chat("長" * (BUDGET // 2 - len(prompt) + 1))
+
+    assert model.requests == []
+    assert agent.history == before
+    assert agent.chat("短的問題") == "ok"
+    assert SUMMARY in model.requests[-1].system
+
+
 @pytest.mark.parametrize("reply", ["", "   "])
 def test_a_failed_summary_loses_nothing(
     model: FakeModel, tmp_path: Path, reply: str
