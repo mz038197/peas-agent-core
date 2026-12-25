@@ -4,7 +4,7 @@ Agent Workshop 核心（agent_core.py）— WG-12～21 邏輯 + WG-22 `Agent` �
 對齊 `challenges-agent-workshop.md`（**WG-12～22**）；CLI 進入點見 **`main.py`**。
 學生 CLI 進入點：**`main.py`**（`from agent_core import Agent`）。
 
-公開 API：`Agent.create(workspace=..., session_name=..., config_path=..., config=..., builtin_tools=...)`、`Agent.chat(user_text, *, image_path=..., on_token=..., on_reasoning=..., on_stream_reset=...)`、`Agent.reload_llm_config()`
+公開 API：`Agent.create(workspace=..., session_name=..., config_path=..., config=..., builtin_tools=..., mcp_servers=...)`、`Agent.chat(user_text, *, image_path=..., on_token=..., on_reasoning=..., on_stream_reset=...)`、`Agent.reload_llm_config()`
 """
 
 from __future__ import annotations
@@ -56,8 +56,10 @@ from peas_agent.prompt_templates import (
 )
 from peas_agent.llm_content import estimate_ai_message_text_length, extract_answer_text, iter_chunk_deltas
 from peas_agent.memory_archive import archive_session_chunk
+from peas_agent.mcp_tools import load_host_tools, load_portal_tools
 from peas_agent.memory_store import MemoryStore, configure_memory_store, get_memory_store
 from peas_agent.tools_loader import (
+    LoadResult,
     ToolsLoader,
     build_tools_summary,
     merge_tools,
@@ -104,9 +106,13 @@ class AgentRuntime:
     from_host: bool = False
     # 宿主給的內建工具名單；None 是預設的全部工具。
     builtin_names: tuple[str, ...] | None = None
-    # 下面兩個由 _load_tools() 填入。
+    # 宿主給的 MCP server 連線。裡面有金鑰，所以不印出來。
+    mcp_servers: dict[str, Any] = field(default_factory=dict, repr=False)
+    # 下面四個由 _load_tools() 填入。
     builtin: BuiltinTools | None = None
     tools: dict[str, Any] = field(default_factory=dict)
+    mcp_tools: list[Any] = field(default_factory=list)
+    mcp_failed: dict[str, str] = field(default_factory=dict)
 
     def current_host_context(self) -> str:
         if self.from_host or self.host_context_calls == _HOST_CONTEXT_CALLS:
@@ -275,17 +281,27 @@ def _resolve_project_root(project_root: str | Path | None) -> Path:
     return discover_project_root(Path.cwd())
 
 
-def init_workspace(workspace: Path) -> Path:
+def init_workspace(workspace: Path, *, bundled: bool = True) -> Path:
+    """`bundled` 是 False 時，不放範例工具和內建技能，也不建立它們的資料夾。"""
     root = workspace.expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
-    sync_workspace_templates(root, silent=True)
+    sync_workspace_templates(root, silent=True, example_tool=bundled)
     (root / "memory").mkdir(parents=True, exist_ok=True)
     (root / "sessions").mkdir(parents=True, exist_ok=True)
     (root / "skills").mkdir(parents=True, exist_ok=True)
-    (root / "builtin_skills").mkdir(parents=True, exist_ok=True)
-    (root / "tools").mkdir(parents=True, exist_ok=True)
-    sync_bundled_skills(root, silent=True)
+    if bundled:
+        (root / "builtin_skills").mkdir(parents=True, exist_ok=True)
+        (root / "tools").mkdir(parents=True, exist_ok=True)
+        sync_bundled_skills(root, silent=True)
     return root
+
+
+def _create_skills_loader(workspace: Path, *, from_host: bool) -> SkillsLoader:
+    loader = SkillsLoader(workspace)
+    if from_host:
+        # 宿主沒有給內建技能；workspace 裡可能有以前複製的。
+        loader.builtin_skills = None
+    return loader
 
 
 def sync_bundled_skills(workspace: Path, *, silent: bool = False) -> list[str]:
@@ -430,7 +446,10 @@ def _publish_runtime(runtime: AgentRuntime) -> None:
     SKILLS_LOADER = runtime.skills_loader
     TOOLS_LOADER = runtime.tools_loader
     _set_memory_paths(runtime.workspace)
-    _rebuild_tool_registry(list(runtime.tools.values()))
+    # 宿主給的連線只屬於那一個 agent，所以它的工具不放進共用的清單。
+    _rebuild_tool_registry(
+        [t for t in runtime.tools.values() if not any(t is own for own in runtime.mcp_tools)]
+    )
 
 
 def _module_runtime() -> AgentRuntime:
@@ -467,7 +486,7 @@ def _detect_shell_name() -> str:
     return shell_name or "POSIX shell"
 
 
-def _get_identity(workspace: Path, project_root: Path) -> str:
+def _get_identity(workspace: Path, project_root: Path, *, from_host: bool = False) -> str:
     """Render identity + platform policy from bundled templates."""
     root = workspace.expanduser().resolve()
     system = platform.system()
@@ -486,6 +505,7 @@ def _get_identity(workspace: Path, project_root: Path) -> str:
         project_root=str(project_root.expanduser().resolve()),
         runtime=runtime,
         platform_policy=platform_policy,
+        from_host=from_host,
     )
 
 
@@ -637,20 +657,8 @@ _PORTAL_LOCK = threading.Lock()
 
 def _load_portal_tools(project_root: Path) -> tuple[list[Any], str | None]:
     """依專案根重讀 Portal 設定並載入工具。失敗時不中斷對話。"""
-    from peas_agent_mcp import (
-        ensure_mcp_config,
-        get_vans_mcp_tools,
-        reset_mcp_config_for_tests,
-    )
-
-    try:
-        with _PORTAL_LOCK:
-            # 套件會記住第一次讀到的設定；每次載入都先清掉，改讀這個專案根。
-            reset_mcp_config_for_tests()
-            ensure_mcp_config(project_root=project_root)
-            return list(get_vans_mcp_tools()), None
-    except Exception as e:
-        return [], f"Portal 工具載入失敗，已略過：{e}"
+    with _PORTAL_LOCK:
+        return load_portal_tools(project_root)
 
 
 def _load_builtin_tools(runtime: AgentRuntime) -> BuiltinTools:
@@ -673,8 +681,12 @@ def _load_builtin_tools(runtime: AgentRuntime) -> BuiltinTools:
 
 def _load_tools(runtime: AgentRuntime) -> list[Any]:
     """載入這個 agent 的全部工具，並記在 `runtime`。"""
-    result = _tools_loader(runtime).load_all()
+    # 宿主沒有給 Workspace 工具，所以它的 agent 沒有。
+    result = LoadResult([], [], []) if runtime.from_host else _tools_loader(runtime).load_all()
     warnings = list(result.warnings)
+    runtime.mcp_tools, runtime.mcp_failed = load_host_tools(runtime.mcp_servers)
+    for server, reason in runtime.mcp_failed.items():
+        warnings.append(f"宿主的 MCP server {server!r} 接不上，已略過：{reason}")
     # Portal 設定用環境變數的金鑰，所以不給由宿主交付設定的 agent。
     portal_tools: list[Any] = []
     if not runtime.from_host:
@@ -684,17 +696,24 @@ def _load_tools(runtime: AgentRuntime) -> list[Any]:
     runtime.builtin = _load_builtin_tools(runtime)
     merged = merge_tools(
         runtime.builtin.tools,
+        runtime.mcp_tools,
+        warnings=warnings,
+        skipped_label="host MCP tool",
+        winner_label="a builtin tool or an earlier host MCP tool",
+    )
+    merged = merge_tools(
+        merged,
         portal_tools,
         warnings=warnings,
         skipped_label="portal tool",
-        winner_label="a builtin tool",
+        winner_label="a builtin or host MCP tool",
     )
     merged = merge_tools(
         merged,
         result.tools,
         warnings=warnings,
         skipped_label="workspace tool",
-        winner_label="a builtin or portal tool",
+        winner_label="a builtin or MCP tool",
     )
     for warning in warnings:
         print(f"（tools: {warning}）")
@@ -1462,7 +1481,9 @@ def build_system_prompt(
     """
     if runtime is None:
         runtime = _module_runtime()
-    parts: list[str] = [_get_identity(runtime.workspace, runtime.project_root)]
+    parts: list[str] = [
+        _get_identity(runtime.workspace, runtime.project_root, from_host=runtime.from_host)
+    ]
 
     bootstrap = _load_bootstrap_files(runtime.workspace)
     if bootstrap:
@@ -1522,7 +1543,7 @@ def build_system_prompt(
         )
         parts.append("# Skills\n\n" + intro + summary)
 
-    tool_entries = _tools_loader(runtime).list_entries()
+    tool_entries = [] if runtime.from_host else _tools_loader(runtime).list_entries()
     tools_summary = build_tools_summary(tool_entries)
     if tools_summary:
         tool_intro = (
@@ -1648,12 +1669,16 @@ class Agent:
         config_path: str | Path | None = None,
         config: Mapping[str, Any] | None = None,
         builtin_tools: Sequence[str] | None = None,
+        mcp_servers: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> Agent:
         """建立一個 agent；它的設定、工具和技能不和其他 agent 共用。
 
         config：宿主直接交付的設定，格式和 config.json 相同，沒寫的項目用預設值。這時不讀也不寫
-            設定檔，`llm.api_key` 和 workspace 一定要給，也不載入 Portal 工具。
+            設定檔，`llm.api_key` 和 workspace 一定要給，也不載入 Portal 工具、
+            Workspace 工具和內建技能。
         builtin_tools：可以用的內建工具。省略是預設的全部工具，空的名單是沒有內建工具。
+        mcp_servers：直接交付的 MCP server，名稱 → {"url": ..., "headers": {...}}。接不上的 server
+            不會中斷，它的名稱和原因在 `mcp_failed`。
         """
         if config is not None and config_path is not None:
             raise ValueError("config 和 config_path 只能給一個。")
@@ -1670,18 +1695,19 @@ class Agent:
             resolved_config_path = _get_config_path()
             loaded_config = _ensure_config()
             chosen_workspace = _resolve_workspace(workspace, loaded_config)
-        resolved_workspace = init_workspace(chosen_workspace)
+        resolved_workspace = init_workspace(chosen_workspace, bundled=not from_host)
         resolved_project_root = _resolve_project_root(project_root)
         runtime = AgentRuntime(
             workspace=resolved_workspace,
             project_root=resolved_project_root,
             config=loaded_config,
-            skills_loader=SkillsLoader(resolved_workspace),
+            skills_loader=_create_skills_loader(resolved_workspace, from_host=from_host),
             tools_loader=ToolsLoader(resolved_workspace),
             host_context=(host_context or "").strip(),
             host_context_calls=_HOST_CONTEXT_CALLS,
             from_host=from_host,
             builtin_names=None if builtin_tools is None else tuple(builtin_tools),
+            mcp_servers=copy.deepcopy(dict(mcp_servers or {})),
         )
         store = configure_memory_store(resolved_workspace, activate=not from_host)
 
@@ -1729,6 +1755,11 @@ class Agent:
         self.runtime = runtime
         self.config = runtime.config
         _publish_runtime(runtime)
+
+    @property
+    def mcp_failed(self) -> dict[str, str]:
+        """接不上的宿主 MCP server：名稱 → 原因，不含 header 的值。"""
+        return dict(self.runtime.mcp_failed)
 
     def _run_tool(self, name: str, args: dict[str, Any]) -> str:
         return _run_tool(self.runtime.tools, self.runtime.builtin, name, args)

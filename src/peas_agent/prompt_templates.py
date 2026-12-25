@@ -36,7 +36,9 @@ def load_bundled_template(template_name: str) -> str | None:
     return path.read_text(encoding="utf-8")
 
 
-def sync_workspace_templates(workspace: Path, *, silent: bool = False) -> list[str]:
+def sync_workspace_templates(
+    workspace: Path, *, silent: bool = False, example_tool: bool = True
+) -> list[str]:
     """Copy bundled templates into workspace when missing; never overwrite existing files."""
     added: list[str] = []
 
@@ -56,11 +58,12 @@ def sync_workspace_templates(workspace: Path, *, silent: bool = False) -> list[s
 
     _write(_TEMPLATES_ROOT / "memory" / "MEMORY.md", workspace / "memory" / "MEMORY.md")
     (workspace / "skills").mkdir(exist_ok=True)
-    (workspace / "tools").mkdir(exist_ok=True)
-    _write(
-        _TEMPLATES_ROOT / "tools" / "example_calc" / "tool.py",
-        workspace / "tools" / "example_calc" / "tool.py",
-    )
+    if example_tool:
+        (workspace / "tools").mkdir(exist_ok=True)
+        _write(
+            _TEMPLATES_ROOT / "tools" / "example_calc" / "tool.py",
+            workspace / "tools" / "example_calc" / "tool.py",
+        )
 
     if added and not silent:
         for name in added:

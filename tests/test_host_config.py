@@ -17,8 +17,6 @@ from fake_model import FakeModel, ModelRequest, ToolCall, fake_model
 from peas_agent import Agent, set_host_context
 
 WAIT = 20
-# 新的 workspace 範本裡的 Workspace 工具；內建工具的名單不管它。
-TEMPLATE_TOOL = "example_add"
 
 
 @pytest.fixture
@@ -107,16 +105,18 @@ def test_two_agents_answer_at_the_same_time_with_their_own_state(
     def respond(request: ModelRequest) -> Any:
         both_are_answering.wait(WAIT)
         if not request.tool_results:
-            return [ToolCall("whoami"), ToolCall("read_file", {"path": "note.txt"})]
+            return [ToolCall("read_file", {"path": "note.txt"}), ToolCall("whoami")]
         return f"answer for {request.key}"
 
     model.responder = respond
     answers = together(*(lambda a=a: a.chat("hi") for a in agents.values()))
 
     assert answers == ["answer for key-a", "answer for key-b"]
+    # 只有從設定檔建立的 agent 有 Workspace 工具。
+    workspace_tools = {"example_add", "whoami"} if given_by == "config_path" else set()
     expected_tools = {
-        "key-a": {TEMPLATE_TOOL, "whoami", "read_file"},
-        "key-b": {TEMPLATE_TOOL, "whoami", "read_file", "list_dir"},
+        "key-a": {"read_file"} | workspace_tools,
+        "key-b": {"read_file", "list_dir"} | workspace_tools,
     }
     for key in agents:
         first, second = model.sent_by(key)
@@ -124,7 +124,8 @@ def test_two_agents_answer_at_the_same_time_with_their_own_state(
         assert first.tool_names == expected_tools[key]
         assert f"context of {key}" in first.system
         assert str((tmp_path / key).resolve()) in first.system
-        assert second.tool_results == [f"tool of {key}", f"1| note of {key}"]
+        whoami = f"tool of {key}" if workspace_tools else "Error: unknown tool 'whoami'"
+        assert second.tool_results == [f"1| note of {key}", whoami]
 
 
 def test_a_running_command_does_not_block_another_agent(
@@ -400,10 +401,54 @@ def test_only_listed_builtin_tools_are_visible_and_run(
 
     assert agent.chat("write") == "done"
 
-    assert model.requests[0].tool_names == visible | {TEMPLATE_TOOL}
+    assert model.requests[0].tool_names == visible
     assert (project / "out.txt").exists() is written
     result = model.requests[-1].tool_results[0]
     assert result == ("wrote 1 characters to out.txt" if written else "Error: unknown tool 'write_file'")
+
+
+@pytest.mark.parametrize("workspace_was_used", [False, True])
+def test_host_agent_does_not_get_what_the_host_did_not_give(
+    model: FakeModel, project: Path, tmp_path: Path, workspace_was_used: bool
+) -> None:
+    """Workspace 工具和內建技能不給宿主的 agent，workspace 裡已經有它們時也一樣。"""
+    workspace = tmp_path / "ws"
+    if workspace_was_used:
+        add_whoami_tool(workspace, "from the workspace")
+        Agent.create(
+            config_path=write_config(tmp_path / "c.json", host_config(model, "file")),
+            workspace=workspace,
+            project_root=project,
+        ).chat("hi")
+        file_agent = model.sent_by("file")[0]
+        assert {"example_add", "whoami"} <= file_agent.tool_names
+        for text in ("example_add", "woof", "skill-creator", "builtin_skills", "Custom tools"):
+            assert text in file_agent.system
+
+    agent = Agent.create(
+        config=host_config(model), workspace=workspace, project_root=project, builtin_tools=[]
+    )
+    model.script([ToolCall("example_add", {"a": 1, "b": 2})], "done")
+    agent.chat("hi")
+
+    first, second = model.sent_by("host-key")
+    assert first.tool_names == set()
+    assert second.tool_results == ["Error: unknown tool 'example_add'"]
+    for text in ("example_add", "whoami", "woof", "skill-creator", "builtin_skills", "Custom tools"):
+        assert text.lower() not in first.system.lower()
+    if not workspace_was_used:
+        assert not (workspace / "tools").exists()
+        assert not (workspace / "builtin_skills").exists()
+
+
+def test_a_skill_that_the_host_puts_in_the_workspace_is_used(
+    model: FakeModel, tmp_path: Path
+) -> None:
+    skill = tmp_path / "ws" / "skills" / "greet"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nalways: true\n---\nSay moo.", encoding="utf-8")
+    Agent.create(config=host_config(model), workspace=tmp_path / "ws").chat("hi")
+    assert "Say moo." in model.requests[0].system
 
 
 def test_unknown_builtin_tool_name_is_an_error(model: FakeModel, tmp_path: Path) -> None:

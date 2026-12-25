@@ -5,6 +5,7 @@ description = "PEAS Agent Core — LangChain ReAct agent with workspace, memory,
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "anyio>=4.0.0",
     "croniter>=6.0.0",
     "dulwich>=0.22.0",
     "fastapi>=0.115.0",

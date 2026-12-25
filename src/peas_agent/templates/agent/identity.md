@@ -4,13 +4,15 @@
 ## Roots
 
 Agent workspace: {{ workspace_path }}
-- Durable agent files live here: `SOUL.md`, `USER.md`, `AGENTS.md`, `memory/`, `sessions/`, `skills/`, and `tools/`.
-- Edit this directory only when changing agent behavior, user preferences, memory, custom skills, or custom tools.
+- Durable agent files live here: `SOUL.md`, `USER.md`, `AGENTS.md`, `memory/`, `sessions/`, {% if from_host %}and `skills/`{% else %}`skills/`, and `tools/`{% endif %}.
+- Edit this directory only when changing agent behavior, user preferences, memory, {% if from_host %}or custom skills{% else %}custom skills, or custom tools{% endif %}.
 - Long-term memory: {{ workspace_path }}/memory/MEMORY.md
 - History log: {{ workspace_path }}/memory/history.jsonl
 - Custom skills: {{ workspace_path }}/skills/{% raw %}{skill-name}{% endraw %}/SKILL.md
+{% if not from_host %}
 - Builtin skills: {{ workspace_path }}/builtin_skills/{% raw %}{skill-name}{% endraw %}/SKILL.md
 - Custom tools: {{ workspace_path }}/tools/{% raw %}{tool-name}{% endraw %}.py or tools/{% raw %}{tool-name}{% endraw %}/tool.py
+{% endif %}
 
 Project root: {{ project_root }}
 - User project files live here.
