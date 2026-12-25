@@ -1101,6 +1101,7 @@ name = "peas-agent-core"
 version = "0.5.11"
 source = { editable = "." }
 dependencies = [
+    { name = "anyio" },
     { name = "croniter" },
     { name = "dulwich" },
     { name = "fastapi" },
@@ -1129,6 +1130,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "anyio", specifier = ">=4.0.0" },
     { name = "croniter", specifier = ">=6.0.0" },
     { name = "dulwich", specifier = ">=0.22.0" },
     { name = "fastapi", specifier = ">=0.115.0" },
@@ -1157,9 +1159,11 @@ dev = [
 
 [[package]]
 name = "peas-agent-mcp"
-version = "0.3.0"
-source = { git = "https://github.com/mz038197/peas-agent-mcp.git?branch=master#99252cfe2a84b41427784f44c54a771703e591e8" }
+version = "0.4.0"
+source = { git = "https://github.com/mz038197/peas-agent-mcp.git?branch=master#a4cbe99e755f428596b9ea010ea97ae842ad0781" }
 dependencies = [
+    { name = "anyio" },
+    { name = "httpx" },
     { name = "langchain-core" },
     { name = "langchain-mcp-adapters" },
 ]
