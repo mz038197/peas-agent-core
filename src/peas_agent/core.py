@@ -57,7 +57,7 @@ from peas_agent.prompt_templates import (
 )
 from peas_agent.llm_content import estimate_ai_message_text_length, extract_answer_text, iter_chunk_deltas
 from peas_agent.memory_archive import archive_session_chunk
-from peas_agent.mcp_tools import load_host_tools, load_portal_tools
+from peas_agent.mcp_tools import HostTools, load_host_tools, load_portal_tools
 from peas_agent.memory_store import MemoryStore, configure_memory_store, get_memory_store
 from peas_agent.tools_loader import (
     LoadResult,
@@ -129,11 +129,10 @@ class AgentRuntime:
     # False：不讀也不寫 workspace 的長期記憶，太長的部分變成 session_summary。
     long_term_memory: bool = True
     session_summary: SessionSummary = SessionSummary()
-    # 下面四個由 _load_tools() 填入。
+    # 下面三個由 _load_tools() 填入。
     builtin: BuiltinTools | None = None
     tools: dict[str, Any] = field(default_factory=dict)
-    mcp_tools: list[Any] = field(default_factory=list)
-    mcp_failed: dict[str, str] = field(default_factory=dict)
+    host_mcp: HostTools = field(default_factory=HostTools)
 
     def current_host_context(self) -> str:
         if self.from_host or self.host_context_calls == _HOST_CONTEXT_CALLS:
@@ -469,7 +468,7 @@ def _publish_runtime(runtime: AgentRuntime) -> None:
     _set_memory_paths(runtime.workspace)
     # 宿主給的連線只屬於那一個 agent，所以它的工具不放進共用的清單。
     _rebuild_tool_registry(
-        [t for t in runtime.tools.values() if not any(t is own for own in runtime.mcp_tools)]
+        [t for t in runtime.tools.values() if not any(t is own for own in runtime.host_mcp.tools)]
     )
 
 
@@ -718,9 +717,11 @@ def _load_tools(runtime: AgentRuntime) -> list[Any]:
     # 宿主沒有給 Workspace 工具，所以它的 agent 沒有。
     result = LoadResult([], [], []) if runtime.from_host else _tools_loader(runtime).load_all()
     warnings = list(result.warnings)
-    runtime.mcp_tools, runtime.mcp_failed = load_host_tools(runtime.mcp_servers)
-    for server, reason in runtime.mcp_failed.items():
+    runtime.host_mcp = load_host_tools(runtime.mcp_servers)
+    for server, reason in runtime.host_mcp.failed.items():
         warnings.append(f"宿主的 MCP server {server!r} 接不上，已略過：{reason}")
+    for server, names in runtime.host_mcp.missing.items():
+        warnings.append(f"宿主的 MCP server {server!r} 沒有這些工具：{', '.join(names)}")
     # Portal 設定用環境變數的金鑰，所以不給由宿主交付設定的 agent。
     portal_tools: list[Any] = []
     if not runtime.from_host:
@@ -730,7 +731,7 @@ def _load_tools(runtime: AgentRuntime) -> list[Any]:
     runtime.builtin = _load_builtin_tools(runtime)
     merged = merge_tools(
         runtime.builtin.tools,
-        runtime.mcp_tools,
+        runtime.host_mcp.tools,
         warnings=warnings,
         skipped_label="host MCP tool",
         winner_label="a builtin tool or an earlier host MCP tool",
@@ -1801,8 +1802,9 @@ class Agent:
             設定檔，`llm.api_key` 和 workspace 一定要給，也不載入 Portal 工具、
             Workspace 工具和內建技能。
         builtin_tools：可以用的內建工具。省略是預設的全部工具，空的名單是沒有內建工具。
-        mcp_servers：直接交付的 MCP server，名稱 → {"url": ..., "headers": {...}}。接不上的 server
-            不會中斷，它的名稱和原因在 `mcp_failed`。
+        mcp_servers：直接交付的 MCP server，名稱 → {"url": ..., "headers": {...}, "tools": [...]}。
+            `tools` 是可以用的工具名單；省略是全部，空的名單是沒有，也不連線。接不上的 server
+            和 server 沒有的工具不會中斷，分別在 `mcp_failed` 和 `mcp_missing`。
         long_term_memory：False 時每個對話分開。不啟動 Dream，不讀也不寫 workspace 的記憶，也不讀
             SOUL.md 和 USER.md。對話太長時，摘要取代最舊的部分，只存在這個對話。
         session_file：對話檔的路徑。省略時用 workspace/sessions/ 裡的 session_name。
@@ -1907,7 +1909,12 @@ class Agent:
     @property
     def mcp_failed(self) -> dict[str, str]:
         """接不上的宿主 MCP server：名稱 → 原因，不含 header 的值。"""
-        return dict(self.runtime.mcp_failed)
+        return dict(self.runtime.host_mcp.failed)
+
+    @property
+    def mcp_missing(self) -> dict[str, list[str]]:
+        """宿主 MCP server → 名單裡有、但它沒有的工具。接不上的 server 不在這裡。"""
+        return {name: list(tools) for name, tools in self.runtime.host_mcp.missing.items()}
 
     def _run_tool(self, name: str, args: dict[str, Any]) -> str:
         return _run_tool(self.runtime.tools, self.runtime.builtin, name, args)

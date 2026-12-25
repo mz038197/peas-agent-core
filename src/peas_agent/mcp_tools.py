@@ -11,6 +11,7 @@ import contextvars
 import json
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -146,11 +147,51 @@ def load_portal_tools(project_root: Path) -> tuple[list[Any], str | None]:
         return [], f"Portal 工具載入失敗，已略過：{reason}"
 
 
-def load_host_tools(servers: Mapping[str, Mapping[str, Any]]) -> tuple[list[Any], dict[str, str]]:
-    """宿主 MCP 工具，和接不上的 server（名稱 → 原因）。"""
-    if not servers:
-        return [], {}
+@dataclass
+class HostTools:
+    """宿主 MCP 工具，和宿主要知道的問題。"""
+
+    tools: list[Any] = field(default_factory=list)
+    # 接不上的 server → 原因。
+    failed: dict[str, str] = field(default_factory=dict)
+    # server → 名單裡有、但 server 沒有的工具。
+    missing: dict[str, list[str]] = field(default_factory=dict)
+
+
+def load_host_tools(servers: Mapping[str, Mapping[str, Any]]) -> HostTools:
+    """每個 server 的 `tools` 是可以用的工具名單：省略是全部，空的名單是沒有，也不連線。"""
+    allowed = {name: _allowed_names(name, server) for name, server in servers.items()}
+    wanted = {name: server for name, server in servers.items() if allowed[name] != []}
+    found = HostTools()
+    if not wanted:
+        return found
     from peas_agent_mcp import load_tools_from_connections
 
-    loaded = outside_event_loop(lambda: asyncio.run(load_tools_from_connections(servers)))
-    return callable_tools(loaded.tools, header_secrets(servers.values())), dict(loaded.failed)
+    async def load_each() -> list[Any]:
+        # 一次一個 server，才知道工具來自哪一個。
+        return await asyncio.gather(
+            *(load_tools_from_connections({name: server}) for name, server in wanted.items())
+        )
+
+    tools: list[Any] = []
+    for name, loaded in zip(wanted, outside_event_loop(lambda: asyncio.run(load_each())), strict=True):
+        found.failed.update(loaded.failed)
+        names = allowed[name]
+        if names is None:
+            tools.extend(loaded.tools)
+            continue
+        tools.extend(tool for tool in loaded.tools if tool.name in names)
+        missing = [n for n in names if n not in {tool.name for tool in loaded.tools}]
+        if missing and name not in loaded.failed:
+            found.missing[name] = missing
+    found.tools = callable_tools(tools, header_secrets(servers.values()))
+    return found
+
+
+def _allowed_names(server_name: str, server: Any) -> list[str] | None:
+    names = server.get("tools") if isinstance(server, Mapping) else None
+    if names is None:
+        return None
+    if not isinstance(names, (list, tuple)) or not all(isinstance(name, str) for name in names):
+        raise ValueError(f"mcp_servers[{server_name!r}] 的 tools 必須是工具名稱的清單。")
+    return list(dict.fromkeys(names))

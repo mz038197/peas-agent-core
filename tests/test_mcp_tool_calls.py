@@ -312,6 +312,67 @@ def test_no_server_failed_when_all_answer(
     assert host_agent(model, tmp_path, mcp_servers={"my-tools": given(server)}).mcp_failed == {}
 
 
+@pytest.mark.parametrize(
+    ("allowed", "visible", "missing"),
+    [
+        (["double", "gone_tool", "whoami"], {"double", "whoami"}, {"my-tools": ["gone_tool"]}),
+        (["double"], {"double"}, {}),
+        (["gone_tool"], set(), {"my-tools": ["gone_tool"]}),
+    ],
+)
+def test_only_the_listed_tools_of_a_server_are_visible_and_run(
+    model: FakeModel,
+    server: McpServer,
+    tmp_path: Path,
+    allowed: list[str],
+    visible: set[str],
+    missing: dict[str, list[str]],
+) -> None:
+    agent = host_agent(
+        model, tmp_path, mcp_servers={"my-tools": {**given(server), "tools": allowed}}
+    )
+    model.script([ToolCall("double", {"number": 2}), ToolCall("read_file", {"path": "x"})], "done")
+    agent.chat("go")
+
+    assert model.requests[0].tool_names == visible
+    assert model.requests[-1].tool_results == [
+        "2 * 2 = 4" if "double" in visible else "Error: unknown tool 'double'",
+        "Error: unknown tool 'read_file'",
+    ]
+    assert agent.mcp_missing == missing
+    assert agent.mcp_failed == {}
+
+
+def test_each_server_has_its_own_list(
+    model: FakeModel, server: McpServer, tmp_path: Path
+) -> None:
+    """名單只管它自己的 server；空的名單不連線，接不上的 server 不算缺少工具。"""
+    with mcp_server(CODE_HEADER, OTHER_CODE) as unused, mcp_server(CODE_HEADER, OTHER_CODE) as whole:
+        agent = host_agent(
+            model,
+            tmp_path,
+            mcp_servers={
+                "unused": {**given(unused, OTHER_CODE), "tools": []},
+                "one": {**given(server), "tools": ["whoami"]},
+                "whole": given(whole, OTHER_CODE),
+                "refuses": {**given(server, "wrong-code"), "tools": ["double"]},
+            },
+        )
+        model.script([ToolCall("double", {"number": 2})], "done")
+        agent.chat("go")
+        assert unused.codes_seen == set()
+        assert (server.calls, whole.calls) == ([], ["double"])
+    assert agent.mcp_missing == {}
+    assert set(agent.mcp_failed) == {"refuses"}
+
+
+def test_a_list_that_is_not_a_list_is_an_error(
+    model: FakeModel, server: McpServer, tmp_path: Path
+) -> None:
+    with pytest.raises(ValueError, match="my-tools"):
+        host_agent(model, tmp_path, mcp_servers={"my-tools": {**given(server), "tools": "double"}})
+
+
 # --- 同名 -------------------------------------------------------------------
 
 
