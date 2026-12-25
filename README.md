@@ -105,6 +105,9 @@ agent = Agent.create(
 - `config`：格式和 `config.json` 相同，沒寫的項目用預設值。這時不讀也不寫 `~/.peas-agent/config.json`，`llm.api_key` 和 workspace 一定要給，也不載入 Portal 工具、Workspace 工具和內建技能。
 - `builtin_tools`：可以用的內建工具。省略是預設的全部工具，`[]` 是沒有內建工具。
 - `mcp_servers`：直接交付的 MCP server（streamable HTTP）。它的工具只給這個 agent。同名時留下順序是內建工具、宿主 MCP 工具、Portal 工具、Workspace 工具。接不上的 server 不會中斷，它的名稱和原因在 `agent.mcp_failed`。工具的結果和錯誤會先拿掉 header 的值，再交給模型。
+- `long_term_memory=False`：每個對話分開。不啟動 Dream，不讀也不寫 workspace 的記憶，也不讀 `SOUL.md` 和 `USER.md`。對話太長時，摘要取代最舊的部分，只存在那個對話。
+- `session_file`：對話檔的路徑。省略時存在 workspace 的 `sessions/`。
+- `save_session=False`：不讀也不寫對話檔。
 
 串流 callback（例如 Agent Studio Shell）：`on_token`、`on_reasoning`、`on_stream_reset` 為 optional keyword 參數。
 

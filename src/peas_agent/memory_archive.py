@@ -97,7 +97,10 @@ def cross_session_archive(
     save_session_jsonl,
     message_plaintext,
 ) -> int:
-    """Archive pending content from other sessions. Returns chunks archived."""
+    """Archive pending content from other sessions. Returns chunks archived.
+
+    Skips the sessions of agents without long-term memory.
+    """
     sessions_dir = workspace / "sessions"
     if not sessions_dir.is_dir():
         return 0
@@ -113,7 +116,7 @@ def cross_session_archive(
             continue
 
         history, meta = load_session_jsonl(str(path))
-        if not history:
+        if not history or (meta and meta.get("long_term_memory") is False):
             continue
 
         last = int(meta.get("last_consolidated", 0) or 0) if meta else 0
