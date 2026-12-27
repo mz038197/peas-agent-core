@@ -202,6 +202,11 @@ def fake_model() -> Iterator[FakeModel]:
                 self.send_payload(json.dumps({"data": [{"b64_json": IMAGE_BASE64}]}).encode())
                 return
             reply = model.responder(request)
+            if self.path.endswith("/responses") and not (request.body.get("stream") or isinstance(reply, Hang)):
+                events = _responses_events(request, reply, len(model.requests)).decode()
+                last = events.strip().rsplit("data: ", 1)[1]
+                self.send_payload(json.dumps(json.loads(last)["response"]).encode())
+                return
             if self.path.endswith("/responses") or isinstance(reply, Hang):
                 self.send_stream(request, reply)
                 return
