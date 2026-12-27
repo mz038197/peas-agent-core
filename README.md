@@ -107,9 +107,18 @@ agent = Agent.create(
 - `mcp_servers`：直接交付的 MCP server（streamable HTTP）。它的工具只給這個 agent。同名時留下順序是內建工具、宿主 MCP 工具、Portal 工具、Workspace 工具。每個 server 可以加上 `"tools": [...]`，只給名單裡的工具；省略是全部，`[]` 是沒有，也不連線。接不上的 server 不會中斷，它的名稱和原因在 `agent.mcp_failed`。名單裡有、但 server 沒有的工具在 `agent.mcp_missing`。工具的結果和錯誤會先拿掉 header 的值，再交給模型。
 - `tool_check`：每次執行工具以前呼叫 `tool_check(name, args)`。回傳 `None` 才會執行；回傳文字就不執行，模型拿到這段原因。它丟出錯誤時也不執行。
 - `max_tool_rounds`：一則回答最多幾個工具輪。到了上限還要用工具時，agent 停下來，之後可以請它繼續。
+- `max_images`：每次呼叫模型最多帶對話裡最新的幾張圖片，這一則訊息的也算。已經換成摘要的訊息，圖片也算。省略是只帶這一則訊息的圖片。
 - `long_term_memory=False`：每個對話分開。不啟動 Dream，不讀也不寫 workspace 的記憶，也不讀 `SOUL.md` 和 `USER.md`。對話太長時，摘要取代最舊的部分，只存在那個對話。
 - `session_file`：對話檔的路徑。省略時存在 workspace 的 `sessions/`。
 - `save_session=False`：不讀也不寫對話檔。
+
+一則訊息可以有好幾張圖片：
+
+```python
+agent.chat("比較這兩張", image_paths=["a.png", "b.jpg"])
+```
+
+路徑可以是絕對路徑，也可以是相對於專案根。格式是 PNG、JPEG 或 WebP。只有一張時也可以用 `image_path`。對話檔只存路徑和格式，所以之後還要用圖片時，檔案要留著。檔案不見時，模型只收到文字。
 
 宿主可以看到工具的進度，也可以從別的執行緒停止回答：
 

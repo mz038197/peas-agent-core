@@ -4,7 +4,7 @@ Agent Workshop 核心（agent_core.py）— WG-12～21 邏輯 + WG-22 `Agent` �
 對齊 `challenges-agent-workshop.md`（**WG-12～22**）；CLI 進入點見 **`main.py`**。
 學生 CLI 進入點：**`main.py`**（`from agent_core import Agent`）。
 
-公開 API：`Agent.create(workspace=..., session_name=..., config_path=..., config=..., builtin_tools=..., mcp_servers=..., tool_check=..., max_tool_rounds=...)`、`Agent.chat(user_text, *, image_path=..., on_token=..., on_reasoning=..., on_stream_reset=..., on_tool_event=..., stop=...)`、`Agent.reload_llm_config()`
+公開 API：`Agent.create(workspace=..., session_name=..., config_path=..., config=..., builtin_tools=..., mcp_servers=..., tool_check=..., max_tool_rounds=..., max_images=...)`、`Agent.chat(user_text, *, image_path=..., image_paths=..., on_token=..., on_reasoning=..., on_stream_reset=..., on_tool_event=..., stop=...)`、`Agent.reload_llm_config()`
 """
 
 from __future__ import annotations
@@ -142,6 +142,8 @@ class AgentRuntime:
     # 宿主的工具檢查和工具輪的上限；None 是不檢查、不限制。
     tool_check: ToolCheck | None = None
     max_tool_rounds: int | None = None
+    # 每次呼叫模型最多帶對話裡最新的幾張圖片；None 是只帶這一則訊息的圖片。
+    max_images: int | None = None
     # False：不讀也不寫 workspace 的長期記憶，太長的部分變成 session_summary。
     long_term_memory: bool = True
     session_summary: SessionSummary = SessionSummary()
@@ -858,12 +860,17 @@ def _serialize_tool_calls(tc: Any) -> list[dict[str, Any]]:
 def _message_to_jsonl_line(m: BaseMessage) -> str | None:
     ts = datetime.now().isoformat()
     if isinstance(m, HumanMessage):
-        text, image_path, media_type = human_fields_for_jsonl(m)
+        text, images = human_fields_for_jsonl(m)
         row: dict[str, Any] = {"role": "user", "content": text, "timestamp": ts}
-        if image_path:
-            row["image_path"] = image_path
-            if media_type:
-                row["media_type"] = media_type
+        # 一張圖片的格式和舊版相同。
+        if len(images) == 1:
+            row["image_path"] = images[0].path
+            if images[0].media_type:
+                row["media_type"] = images[0].media_type
+        elif images:
+            row["images"] = [
+                {k: v for k, v in asdict(image).items() if v is not None} for image in images
+            ]
     elif isinstance(m, AIMessage):
         row = {
             "role": "assistant",
@@ -1004,6 +1011,19 @@ def load_session_jsonl(path: str) -> tuple[list[BaseMessage], dict[str, Any] | N
 # WG-21：多模態附圖、JSONL image_path、history 占位、送模剝歷史圖
 # ---------------------------------------------------------------------------
 
+
+@dataclass(frozen=True)
+class ChatImage:
+    """一則訊息的一張圖片；只記路徑和格式，不記內容。"""
+
+    path: str
+    media_type: str | None = None
+
+
+# `HumanMessage.additional_kwargs` 的鍵：(文字, 圖片)。只有這個程式用，不送給模型。有它時不從占位文字找
+# 圖片，所以使用者自己打的同樣文字不會變成圖片。
+_IMAGES_KEY = "peas_agent_images"
+
 _IMAGE_PLACEHOLDER_RE = re.compile(
     r"\n\n\[此回合曾附圖，路徑：([^\]]+)\](?:（media_type=([^）]+)）)?\s*$"
 )
@@ -1017,36 +1037,111 @@ def parse_history_human_content(content: str) -> tuple[str, str | None, str | No
     return text, match.group(1), match.group(2)
 
 
+def _image_note(image: ChatImage) -> str:
+    note = f"[此回合曾附圖，路徑：{image.path}]"
+    return f"{note}（media_type={image.media_type}）" if image.media_type else note
+
+
+def _text_with_notes(text: str, images: Sequence[ChatImage]) -> str:
+    return "\n\n".join(part for part in (text, "\n".join(map(_image_note, images))) if part)
+
+
 def history_human_placeholder(
     text: str, image_rel: str | None, media_type: str | None = None
 ) -> HumanMessage:
     """WG-21：寫入 history／JSONL 前之純字串 user（含附圖占位）。"""
-    if not image_rel:
-        return HumanMessage(content=text)
-    extra = f"[此回合曾附圖，路徑：{image_rel}]"
-    if media_type:
-        extra += f"（media_type={media_type}）"
-    body = f"{text}\n\n{extra}" if text else extra
-    return HumanMessage(content=body)
+    images = [ChatImage(image_rel, media_type)] if image_rel else []
+    return HumanMessage(content=_text_with_notes(text, images))
 
 
-def human_fields_for_jsonl(m: HumanMessage) -> tuple[str, str | None, str | None]:
-    """自 history 占位 HumanMessage 抽出 JSONL 欄位（不得序列化 list content）。"""
+def history_human_with_images(text: str, images: Sequence[ChatImage]) -> HumanMessage:
+    """和 `history_human_placeholder` 相同，但可以有好幾張圖片，並另外記著它們。"""
+    if images:
+        text = text.rstrip()
+    return HumanMessage(
+        content=_text_with_notes(text, images),
+        additional_kwargs={_IMAGES_KEY: (text, tuple(images))},
+    )
+
+
+def human_fields_for_jsonl(m: HumanMessage) -> tuple[str, tuple[ChatImage, ...]]:
+    """自 history 的 HumanMessage 取出文字和圖片（不得序列化 list content）。"""
     if isinstance(m.content, list):
         raise ValueError("WG-21：不可將多模態 HumanMessage 直接寫入 JSONL")
-    content = str(m.content)
-    text, image_path, media_type = parse_history_human_content(content)
-    return text, image_path, media_type
+    known = m.additional_kwargs.get(_IMAGES_KEY)
+    if known is not None:
+        return known
+    text, image_path, media_type = parse_history_human_content(str(m.content))
+    return text, (ChatImage(image_path, media_type),) if image_path else ()
 
 
 def load_user_row_to_history_human(row: dict[str, Any]) -> HumanMessage:
-    """WG-21／WG-16：冷啟動載入 user 列；有 image_path 亦只還原占位，不讀圖。"""
-    text = str(row.get("content", ""))
-    rel = row.get("image_path")
-    if not rel:
-        return HumanMessage(content=text)
-    mt = row.get("media_type")
-    return history_human_placeholder(text, str(rel), str(mt) if mt else None)
+    """WG-21／WG-16：冷啟動載入 user 列；有圖片亦只還原占位，不讀圖。"""
+    found = row.get("images")
+    if not isinstance(found, list):
+        found = [{"path": row.get("image_path"), "media_type": row.get("media_type")}]
+    images = [
+        ChatImage(str(image["path"]), str(image.get("media_type") or "") or None)
+        for image in found
+        if isinstance(image, dict) and image.get("path")
+    ]
+    return history_human_with_images(str(row.get("content", "")), images)
+
+
+def _image_block(path: Path) -> dict[str, Any]:
+    url = image_bytes_to_data_url(path.read_bytes(), guess_media_type(path))
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+def _try_image_block(path: str, project_root: Path) -> dict[str, Any] | None:
+    try:
+        return _image_block(resolve_under(project_root, path))
+    except (OSError, ValueError) as e:
+        print(f"[warn] cannot read image {path}: {e}")
+        return None
+
+
+def messages_with_newest_images(
+    messages: Sequence[BaseMessage], start: int, limit: int, project_root: Path
+) -> list[BaseMessage]:
+    """`messages[start:]` 的送模副本，帶著 `messages` 裡最新的 `limit` 張圖片。
+
+    每張圖片在它原本的訊息裡。`start` 以前的訊息已經換成摘要，它們的圖片放在最前面多出來的一則訊息。
+    讀不到的圖片不算在 `limit` 裡；它和更舊的圖片只有占位文字。
+    """
+    blocks: dict[tuple[int, int], dict[str, Any]] = {}
+    parts = {
+        i: human_fields_for_jsonl(m) for i, m in enumerate(messages) if isinstance(m, HumanMessage)
+    }
+    for i in reversed(parts):
+        images = parts[i][1]
+        for n in reversed(range(len(images))):
+            if len(blocks) == limit:
+                break
+            block = _try_image_block(images[n].path, project_root)
+            if block is not None:
+                blocks[i, n] = block
+
+    out: list[BaseMessage] = []
+    earlier = sorted(key for key in blocks if key[0] < start)
+    if earlier:
+        paths = "、".join(parts[i][1][n].path for i, n in earlier)
+        intro = (
+            "[這個對話較早的圖片，由舊到新。它們原本的訊息太舊，已經不在下面。"
+            f"這不是新的要求。路徑：{paths}]"
+        )
+        out.append(
+            HumanMessage(content=[{"type": "text", "text": intro}, *(blocks[key] for key in earlier)])
+        )
+    for i, message in enumerate(messages[start:], start):
+        text, images = parts.get(i, ("", ()))
+        sent = [blocks[i, n] for n in range(len(images)) if (i, n) in blocks]
+        if not sent:
+            out.append(message)
+            continue
+        text = _text_with_notes(text, [m for n, m in enumerate(images) if (i, n) not in blocks])
+        out.append(HumanMessage(content=[*([{"type": "text", "text": text}] if text else []), *sent]))
+    return out
 
 
 def build_human_message_for_current_turn(
@@ -1070,14 +1165,10 @@ def build_human_message_for_current_turn(
         print(f"[warn] missing image for current turn: {image_rel}")
         return HumanMessage(content=text)
 
-    media_type = guess_media_type(full)
-    with open(full, "rb") as f:
-        data = f.read()
-    url = image_bytes_to_data_url(data, media_type)
     blocks: list[dict[str, Any]] = []
     if text:
         blocks.append({"type": "text", "text": text})
-    blocks.append({"type": "image_url", "image_url": {"url": url}})
+    blocks.append(_image_block(full))
     return HumanMessage(content=blocks)
 
 
@@ -1203,8 +1294,12 @@ def _known_tool_call_ids(messages: list[BaseMessage], before_index: int) -> set[
     return ids
 
 
-def messages_for_model(messages: list[BaseMessage]) -> list[BaseMessage]:
+def messages_for_model(
+    messages: list[BaseMessage], *, keep_past_images: bool = False
+) -> list[BaseMessage]:
     """WG-18＋WG-21：送模副本（tool 修復；歷史剝圖、本輪可多模態）。
+
+    `keep_past_images`：呼叫端已經選好圖片，歷史的圖片也留著。
 
     回傳新 list，不就地修改輸入（避免污染將寫入 JSONL 的 history）。
     """
@@ -1259,7 +1354,7 @@ def messages_for_model(messages: list[BaseMessage]) -> list[BaseMessage]:
             insert_at += 1
         i += 1
 
-    return _keep_image_only_on_current_human(out)
+    return out if keep_past_images else _keep_image_only_on_current_human(out)
 
 
 # ---------------------------------------------------------------------------
@@ -1285,6 +1380,7 @@ def run_react_turn(
     tool_runner: Callable[[str, dict[str, Any]], str] | None = None,
     stop: StopSignal | None = None,
     max_tool_rounds: int | None = None,
+    keep_past_images: bool = False,
     on_end: Callable[[EndReason], None] | None = None,
 ) -> tuple[str, list[BaseMessage]]:
     """單輪 ReAct：stream → tool_calls → ToolMessage 迴圈，直到純文字回覆。
@@ -1295,6 +1391,7 @@ def run_react_turn(
     `tool_runner` 執行一個工具；省略時用模組最後載入的工具。
     `stop` 停止後不開始新的工具；這時 `llm_tools` 要是 `StoppableModel`，它停止時丟出 `Stopped`。
     `max_tool_rounds` 輪工具以後，模型還可以回答一次；它又要求工具時就停下來。
+    `keep_past_images` 是 True 時，`past` 裡的圖片也送給模型。
     沒有執行的工具也有一則結果，因為模型不接受沒有結果的工具要求。
     """
     messages: list[BaseMessage] = [
@@ -1309,7 +1406,7 @@ def run_react_turn(
     tool_rounds = 0
 
     while True:
-        messages = messages_for_model(messages)
+        messages = messages_for_model(messages, keep_past_images=keep_past_images)
         try:
             response = _stream_model_response(
                 llm_tools,
@@ -1908,6 +2005,7 @@ class Agent:
         mcp_servers: Mapping[str, Mapping[str, Any]] | None = None,
         tool_check: ToolCheck | None = None,
         max_tool_rounds: int | None = None,
+        max_images: int | None = None,
         long_term_memory: bool = True,
         session_file: str | Path | None = None,
         save_session: bool = True,
@@ -1924,6 +2022,8 @@ class Agent:
         tool_check：每次執行工具以前呼叫 `tool_check(name, args)`，每一種工具都會問。回傳 None 才會
             執行；回傳文字就不執行，模型拿到這段原因。它丟出錯誤或回傳別的東西時也不執行。
         max_tool_rounds：一則回答最多幾個工具輪；省略是不限制。
+        max_images：每次呼叫模型最多帶對話裡最新的幾張圖片，這一則訊息的也算。已經換成摘要的訊息，圖片
+            也算。省略是只帶這一則訊息的圖片，不限制張數。
         long_term_memory：False 時每個對話分開。不啟動 Dream，不讀也不寫 workspace 的記憶，也不讀
             SOUL.md 和 USER.md。對話太長時，摘要取代最舊的部分，只存在這個對話。
         session_file：對話檔的路徑。省略時用 workspace/sessions/ 裡的 session_name。
@@ -1935,6 +2035,8 @@ class Agent:
             raise ValueError("save_session 是 False 時，不能給 session_name 或 session_file。")
         if max_tool_rounds is not None and max_tool_rounds < 1:
             raise ValueError("max_tool_rounds 要是 1 以上的整數。")
+        if max_images is not None and max_images < 1:
+            raise ValueError("max_images 要是 1 以上的整數。")
         if config is not None and config_path is not None:
             raise ValueError("config 和 config_path 只能給一個。")
         from_host = config is not None
@@ -1965,6 +2067,7 @@ class Agent:
             mcp_servers=copy.deepcopy(dict(mcp_servers or {})),
             tool_check=tool_check,
             max_tool_rounds=max_tool_rounds,
+            max_images=max_images,
             long_term_memory=long_term_memory,
         )
         store = (
@@ -2099,6 +2202,7 @@ class Agent:
         user_text: str,
         *,
         image_path: str | None = None,
+        image_paths: Sequence[str | Path] | None = None,
         on_token: Callable[[str], None] | None = None,
         on_reasoning: Callable[[str], None] | None = None,
         on_stream_reset: Callable[[], None] | None = None,
@@ -2107,25 +2211,41 @@ class Agent:
     ) -> str:
         """回答一則訊息，並回傳文字。`end_reason` 是結束的原因：done、stopped 或 round_limit。
 
+        image_path：這則訊息的一張圖片。
+        image_paths：這則訊息的好幾張圖片，照順序；和 image_path 只能給一個。路徑可以是絕對路徑，也可以是
+            相對於 project root。對話檔存給的路徑，不存內容。檔案不見時，模型只收到文字。
         on_tool_event：每個工具開始和結束時各呼叫一次，和其他的 callback 在同一個執行緒。
         stop：宿主從別的執行緒呼叫 `stop.stop()` 來停止這則回答；每則訊息用新的 `StopSignal`。停止時
             回傳空字串，沒說完的文字不留在對話裡。模型呼叫會馬上中斷，已經開始的工具會做完。
         """
+        if image_paths is not None and (image_path is not None or isinstance(image_paths, str)):
+            raise ValueError("image_paths 要是路徑的清單，而且不能和 image_path 一起給。")
         self.end_reason = None
         llm: Any = self.llm if stop is None else StoppableModel(self.llm, stop)
         llm_tools: Any = self.llm_tools if stop is None else StoppableModel(self.llm_tools, stop)
-        image_rel = image_path
-        media_type: str | None = None
-        if image_rel:
-            try:
-                media_type = guess_media_type(resolve_under(self.runtime.project_root, image_rel))
-            except PermissionError:
-                media_type = None
-
-        history_human = history_human_placeholder(user_text, image_rel, media_type)
-        human_for_send = build_human_message_for_current_turn(
-            user_text, image_rel, self.runtime.project_root
-        )
+        project_root = self.runtime.project_root
+        max_images = self.runtime.max_images
+        if image_paths is None:
+            image_paths = [image_path] if image_path else []
+            single = max_images is None
+        else:
+            single = False
+        images = [
+            ChatImage(str(path), guess_media_type(resolve_under(project_root, str(path))))
+            for path in image_paths
+        ]
+        human_for_send: HumanMessage | None = None
+        if single:
+            # 沒有用新的選項：這則訊息和以前完全一樣。
+            image = images[0] if images else None
+            history_human = history_human_placeholder(
+                user_text, image and image.path, image and image.media_type
+            )
+            human_for_send = build_human_message_for_current_turn(
+                user_text, image and image.path, project_root
+            )
+        else:
+            history_human = history_human_with_images(user_text, images)
 
         from peas_agent.chat_activity import chat_activity
 
@@ -2150,6 +2270,18 @@ class Agent:
 
             system_text = build_system_prompt(self.store, self.runtime)
             past = self.history[self.last_consolidated:]
+            if human_for_send is None and max_images is None:
+                [human_for_send] = messages_with_newest_images(
+                    [history_human], 0, len(images), project_root
+                )
+            elif human_for_send is None:
+                *past, human_for_send = messages_with_newest_images(
+                    [*self.history, history_human],
+                    # 對話檔少了幾行時，不讓範圍蓋到這一則。
+                    min(self.last_consolidated, len(self.history)),
+                    max_images,
+                    project_root,
+                )
 
             end_reasons: list[EndReason] = []
             final_text, turn_messages = run_react_turn(
@@ -2164,6 +2296,7 @@ class Agent:
                 tool_runner=partial(self._run_chat_tool, stop=stop, on_tool_event=on_tool_event),
                 stop=stop,
                 max_tool_rounds=self.runtime.max_tool_rounds,
+                keep_past_images=max_images is not None,
                 on_end=end_reasons.append,
             )
 
