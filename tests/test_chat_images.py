@@ -47,6 +47,8 @@ def create(model: FakeModel, project: Path, tmp_path: Path) -> Callable[..., Age
                         "use_responses_api": responses_api,
                     },
                     "token_budget": BUDGET,
+                    # 不啟動 Dream 排程；它的執行緒會留到別的測試。
+                    "dream": {"enabled": False},
                 },
                 "workspace": tmp_path / "workspace",
                 "project_root": project,
