@@ -1,6 +1,6 @@
 # 宿主可以控制每一個 agent
 
-狀態：已接受（VC-553；圖片的部分是 VC-674，還在提議）。
+狀態：已接受（VC-553；圖片的部分是 VC-674）。
 
 VCStage 要用 `peas-agent-core` 當作 agent 的來源。它在一個程式裡同時使用好幾個 agent，每個 agent 的模型和工具可以不同。現在的設定、執行工具用的清單、專案根和 loader 放在模組的全域變數，後建立的 agent 會蓋掉前一個。記憶依 workspace 分開，所以同一個 workspace 的 agent 共用記憶。所以我們把這些狀態放進每個 `Agent`，並讓宿主控制它。
 
